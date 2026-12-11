@@ -1,10 +1,7 @@
+from functools import lru_cache
 import mimetypes
 from pathlib import Path
 import re
-
-from google import genai
-from google.genai import types
-from pydantic import BaseModel, Field
 
 AI_PLATFORMS = [
     "Google Flow",
@@ -95,66 +92,77 @@ _TEXT_PROP_KEYWORDS = (
 )
 
 
-class ShotItem(BaseModel):
-    scene_id: str = Field(
-        default="S01",
-        description="場景編號，同一個連續場景共用相同編號（例如：S01、S02）",
-    )
-    location_id: int | None = Field(
-        default=None,
-        description="本鏡頭所在的固定場景資產 ID（必須從【固定場景名冊】挑選，同場次共用同一場景 ID；無則填 null）",
-    )
-    duration_sec: float = Field(
-        default=5.0,
-        description="預估本鏡頭秒數（需落在指定的目標時長區間內，填寫整數或 0.5 倍數）",
-    )
-    character_ids: list[int] = Field(
-        description="本鏡頭畫面中有出現的角色或道具 ID 列表（只能填寫【角色與道具名冊】的 ID，不要放入場景 ID，無則填 []）"
-    )
-    speaker_id: int | None = Field(
-        default=None,
-        description="本鏡實際發話的角色或家電資產 ID（必須從【角色與道具名冊】挑選；若無台詞則填 null）",
-    )
-    scene_setting: str = Field(
-        description="純英文場景環境、空間方位、天氣與光線描述（嚴禁出現中文字，需符合固定場景的空間配置）"
-    )
-    start_frame_prompt: str = Field(
-        default="",
-        description="純英文第 0 秒首幀靜止起始畫面（動作尚未發生前的站位、畫面左右方位、身體/視線朝向與構圖，嚴禁畫出動作結束後的結果，供生圖用）",
-    )
-    action_prompt: str = Field(
-        description="純英文開拍後的物理動作、承接首幀站位與方向的單一順暢移動路徑，以及具體微表情變化。嚴禁使用中文名稱、空泛情緒副詞或重複描述外貌服裝，請一律使用英文代稱（en_alias）"
-    )
-    action_prompt_zh: str = Field(
-        description="繁體中文角色動作、移動方向與具體微表情動態描述（畫面方位須與 action_prompt 一致，供即夢/可靈/海螺等中文平台使用，同樣嚴禁重複描述角色外貌或服裝）"
-    )
-    camera_movement: str = Field(
-        description="英文運鏡與構圖指令（例如：Medium close-up, slow dolly-in, shallow depth of field, cinematic 24fps）"
-    )
-    dialogue: str = Field(
-        description="本鏡繁體中文口語台詞（無台詞留空字串）。標準短鏡模式：只寫純台詞，不加角色前綴；長鏡打包模式：每句寫成 `[起-迄s] 角色名：台詞`，用 `／` 分隔，角色名必須是名冊裡的名稱"
-    )
+@lru_cache(maxsize=1)
+def _get_storyboard_response_model():
+    from pydantic import BaseModel, Field
+
+    class ShotItem(BaseModel):
+        scene_id: str = Field(
+            default="S01",
+            description="場景編號，同一個連續場景共用相同編號（例如：S01、S02）",
+        )
+        location_id: int | None = Field(
+            default=None,
+            description="本鏡頭所在的固定場景資產 ID（必須從【固定場景名冊】挑選，同場次共用同一場景 ID；無則填 null）",
+        )
+        duration_sec: float = Field(
+            default=5.0,
+            description="預估本鏡頭秒數（需落在指定的目標時長區間內，填寫整數或 0.5 倍數）",
+        )
+        character_ids: list[int] = Field(
+            description="本鏡頭畫面中有出現的角色或道具 ID 列表（只能填寫【角色與道具名冊】的 ID，不要放入場景 ID，無則填 []）"
+        )
+        speaker_id: int | None = Field(
+            default=None,
+            description="本鏡實際發話的角色或家電資產 ID（必須從【角色與道具名冊】挑選；若無台詞則填 null）",
+        )
+        scene_setting: str = Field(
+            description="純英文場景環境、空間方位、天氣與光線描述（嚴禁出現中文字，需符合固定場景的空間配置）"
+        )
+        start_frame_prompt: str = Field(
+            default="",
+            description="純英文第 0 秒首幀靜止起始畫面（動作尚未發生前的站位、畫面左右方位、身體/視線朝向與構圖，嚴禁畫出動作結束後的結果，供生圖用）",
+        )
+        action_prompt: str = Field(
+            description="純英文開拍後的物理動作、承接首幀站位與方向的單一順暢移動路徑，以及具體微表情變化。嚴禁使用中文名稱、空泛情緒副詞或重複描述外貌服裝，請一律使用英文代稱（en_alias）"
+        )
+        action_prompt_zh: str = Field(
+            description="繁體中文角色動作、移動方向與具體微表情動態描述（畫面方位須與 action_prompt 一致，供即夢/可靈/海螺等中文平台使用，同樣嚴禁重複描述角色外貌或服裝）"
+        )
+        camera_movement: str = Field(
+            description="英文運鏡與構圖指令（例如：Medium close-up, slow dolly-in, shallow depth of field, cinematic 24fps）"
+        )
+        dialogue: str = Field(
+            description="本鏡繁體中文口語台詞（無台詞留空字串）。標準短鏡模式：只寫純台詞，不加角色前綴；長鏡打包模式：每句寫成 `[起-迄s] 角色名：台詞`，用 `／` 分隔，角色名必須是名冊裡的名稱"
+        )
+
+    class StoryboardResponse(BaseModel):
+        shots: list[ShotItem] = Field(
+            description="依照故事順序拆解出的連續分鏡清單，每顆鏡頭長度依指定的目標時長與打包模式編排"
+        )
+
+    return StoryboardResponse
 
 
-class StoryboardResponse(BaseModel):
-    shots: list[ShotItem] = Field(
-        description="依照故事順序拆解出的連續分鏡清單，每顆鏡頭長度依指定的目標時長與打包模式編排"
-    )
+@lru_cache(maxsize=1)
+def _get_asset_metadata_response_model():
+    from pydantic import BaseModel, Field
 
+    class AssetMetadataResponse(BaseModel):
+        en_alias: str = Field(
+            description="簡短自然的英文代稱（3~8個英文單字，如 'tired male office worker' 或 'matte black robotic vacuum'，嚴禁包含 Pixar/3D style 等畫風詞或鏡頭景別詞）"
+        )
+        short_anchor: str = Field(
+            description="精簡英文外貌或場景核心鎖定詞（15~30個英文單字，只保留最關鍵辨識特徵與配色/空間配置，嚴禁包含畫風詞或 medium shot / low angle 等鏡頭機位詞，供附圖時點名使用）"
+        )
+        visual_anchor: str = Field(
+            description="完整英文外貌/材質/空間鎖定詞（純英文單段，適合無參考圖時使用）"
+        )
+        visual_anchor_zh: str = Field(
+            description="完整繁體中文外貌/材質/空間鎖定詞（純繁體中文單段，供即夢/可靈/海螺使用）"
+        )
 
-class AssetMetadataResponse(BaseModel):
-    en_alias: str = Field(
-        description="簡短自然的英文代稱（3~8個英文單字，如 'tired male office worker' 或 'matte black robotic vacuum'，嚴禁包含 Pixar/3D style 等畫風詞或鏡頭景別詞）"
-    )
-    short_anchor: str = Field(
-        description="精簡英文外貌或場景核心鎖定詞（15~30個英文單字，只保留最關鍵辨識特徵與配色/空間配置，嚴禁包含畫風詞或 medium shot / low angle 等鏡頭機位詞，供附圖時點名使用）"
-    )
-    visual_anchor: str = Field(
-        description="完整英文外貌/材質/空間鎖定詞（純英文單段，適合無參考圖時使用）"
-    )
-    visual_anchor_zh: str = Field(
-        description="完整繁體中文外貌/材質/空間鎖定詞（純繁體中文單段，供即夢/可靈/海螺使用）"
-    )
+    return AssetMetadataResponse
 
 
 STORYBOARD_SYSTEM_PROMPT = """
@@ -664,6 +672,10 @@ def generate_storyboard(
     target_shot_count: int = 8,
     duration_preset: str = "short_4_5s",
 ) -> list[dict]:
+    from google import genai
+    from google.genai import types
+
+    StoryboardResponse = _get_storyboard_response_model()
     client = genai.Client(api_key=api_key)
     preset = get_clip_duration_preset(duration_preset)
     min_sec = preset["min_sec"]
@@ -735,6 +747,8 @@ def generate_storyboard(
 
 
 def optimize_character_anchor(api_key: str, model_name: str, zh_desc: str) -> str:
+    from google import genai
+
     client = genai.Client(api_key=api_key)
     prompt = (
         "將以下角色、道具或場景描述轉換成一段精簡、具體、適合 AI 影片生成的英文鎖定詞"
@@ -753,6 +767,10 @@ def optimize_asset_metadata(
     visual_anchor: str = "",
     asset_type: str = "character",
 ) -> dict:
+    from google import genai
+    from google.genai import types
+
+    AssetMetadataResponse = _get_asset_metadata_response_model()
     client = genai.Client(api_key=api_key)
     type_hint = {"character": "角色", "prop": "道具/家電", "location": "固定場景環境"}.get(asset_type, "角色")
     prompt = f"""
@@ -1021,6 +1039,9 @@ def generate_keyframe_image(
     output_path: Path | None = None,
 ) -> bytes:
     """使用 Gemini 影像生成模型，結合參考圖與首幀生圖 Prompt 產出靜態關鍵幀圖。"""
+    from google import genai
+    from google.genai import types
+
     client = genai.Client(api_key=api_key)
     contents: list = []
 
