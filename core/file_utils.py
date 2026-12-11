@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import time
+from typing import Any
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm"}
 
@@ -115,3 +116,20 @@ def safe_unlink_file(file_path: str | Path | None, keep_path: Path | None = None
     except OSError:
         return False
     return False
+
+
+def match_batch_video_files(
+    file_items: list[tuple[str, Any]],
+    shots: list[dict[str, Any]],
+) -> tuple[list[tuple[int, Any, dict[str, Any]]], list[str]]:
+    """依檔名中的明確鏡號將批量上傳影片配對至對應分鏡。"""
+    shot_by_idx = {s["order_index"]: s for s in shots}
+    matched: list[tuple[int, Any, dict[str, Any]]] = []
+    unmatched: list[str] = []
+    for filename, payload in file_items:
+        num = extract_shot_number(filename)
+        if num and num in shot_by_idx:
+            matched.append((num, payload, shot_by_idx[num]))
+        else:
+            unmatched.append(filename)
+    return matched, unmatched

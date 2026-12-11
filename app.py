@@ -10,6 +10,7 @@ from core.file_utils import (
     find_latest_downloaded_video,
     format_file_age,
     load_saved_api_key,
+    match_batch_video_files,
     save_api_key_to_env,
 )
 from core.protocols import (
@@ -24,6 +25,18 @@ from core.shot_logic import (
     delete_shot_voice as core_delete_shot_voice,
     delete_shot_with_files,
     persist_project_media_file,
+)
+from core.storyboard_params import (
+    build_duration_hints,
+    compute_partial_scene_shot_default,
+    compute_recommended_shots_for_preset,
+    resolve_asset_selection,
+)
+from core.subtitle_params import (
+    build_dialogue_hints,
+    collect_used_character_names,
+    default_subtitle_layout,
+    should_burn_subtitles,
 )
 
 ENV_PATH = Path(__file__).parent / ".env"
@@ -212,30 +225,7 @@ def render_shot_card(
                 st.warning(w_msg)
 
             st.markdown(f"**📋 1. 一鍵複製 Prompt（`{ai_engine.PROMPT_MODES.get(eff_mode, eff_mode)}`）：**")
-            dur_int = int(round(dur_tag))
-            omni_hint = f"Omni 1.2 Flash 可設 {max(3, dur_int)}s" if dur_int <= 15 else "⚠️ 超過 Omni 1.2 Flash 上限 15s"
-            if dur_int <= 4:
-                veo_hint = "Veo 3.1 可選 4s"
-            elif dur_int <= 6:
-                veo_hint = "Veo 3.1 可選 6s"
-            elif dur_int <= 8:
-                veo_hint = "Veo 3.1 可選 8s"
-            else:
-                veo_hint = "⚠️ 超過 Veo 3.1 上限 8s（照 8s 生會截斷後半段）"
-
-            if dur_int <= 5:
-                jimeng_hint = "即夢/可靈可選 5s"
-            elif dur_int <= 10:
-                jimeng_hint = "即夢/可靈可選 10s"
-            elif dur_int <= 12:
-                jimeng_hint = "即夢/可靈需選 12s 模式"
-            else:
-                jimeng_hint = "⚠️ 超過即夢常見 10~12s 上限"
-
-            if dur_tag >= 7.0:
-                st.caption(f"⏱️ 本鏡建議時長：**{dur_int} 秒**（請在生影平台手動設定秒數｜{omni_hint}｜{veo_hint}｜{jimeng_hint}）")
-            else:
-                st.caption(f"⏱️ 本鏡建議時長：**{dur_tag:.0f} 秒**（請在生影平台手動設定秒數｜{omni_hint}｜{veo_hint}）")
+            st.caption(build_duration_hints(dur_tag)["caption"])
             prompt_text = ai_engine.build_platform_prompt(
                 style_prompt=style_prompt,
                 shot=shot,
@@ -1051,23 +1041,11 @@ def render_page(
             style_prompt = st.text_input("全片統一畫風 Prompt", value=proj["style_prompt"])
             story_text = st.text_area("故事劇本內容", value=proj["story_text"], height=200)
 
-            saved_sel = set(proj.get("selected_char_ids") or [])
-            loc_assets = [c for c in characters if (c.get("asset_type") or "character") == "location"]
-            actor_assets = [c for c in characters if (c.get("asset_type") or "character") != "location"]
-
-            loc_opts = [f"{c['id']}: {c['name']}" for c in loc_assets]
-            actor_opts = [f"{c['id']}: {c['name']}" for c in actor_assets]
-
-            default_loc_opts = (
-                [f"{c['id']}: {c['name']}" for c in loc_assets if c["id"] in saved_sel]
-                if saved_sel
-                else loc_opts
-            )
-            default_actor_opts = (
-                [f"{c['id']}: {c['name']}" for c in actor_assets if c["id"] in saved_sel]
-                if saved_sel
-                else actor_opts
-            )
+            sel_info = resolve_asset_selection(characters, proj.get("selected_char_ids") or [])
+            loc_opts = sel_info["loc_opts"]
+            actor_opts = sel_info["actor_opts"]
+            default_loc_opts = sel_info["default_loc_opts"]
+            default_actor_opts = sel_info["default_actor_opts"]
 
             sel_c1, sel_c2 = st.columns(2)
             selected_loc_names = sel_c1.multiselect(
@@ -1084,7 +1062,11 @@ def render_page(
             )
             selected_ids = [int(s.split(":")[0]) for s in (selected_loc_names + selected_actor_names)]
             selected_chars = [char_map[cid] for cid in selected_ids if cid in char_map]
-            rec_shots = ai_engine.estimate_recommended_shots(story_text, target_clip_sec=dur_preset_cfg["target_sec"])
+            dur_preset_cfg, rec_shots = compute_recommended_shots_for_preset(
+                ai_engine,
+                story_text,
+                picked_dur_preset,
+            )
             last_preset_key = f"_last_dur_preset_{proj['id']}"
             shot_cnt_key = f"shot_cnt_{proj['id']}"
             if st.session_state.get(last_preset_key) != picked_dur_preset:
@@ -1164,7 +1146,7 @@ def render_page(
                     scene_choices = sorted({(s.get("scene_id") or "").strip() or f"S{s['order_index']:02d}" for s in existing_shots})
                     sc_c1, sc_c2 = st.columns(2)
                     target_scene = sc_c1.selectbox("要重拆的場次編號 (scene_id)", scene_choices, key=f"part_sc_{proj['id']}")
-                    part_default = max(1, min(20, round(5 * 5.0 / max(5.0, float(dur_preset_cfg["target_sec"])))))
+                    part_default = compute_partial_scene_shot_default(dur_preset_cfg["target_sec"])
                     part_last_preset_key = f"_last_part_dur_preset_{proj['id']}"
                     part_cnt_key = f"part_cnt_{proj['id']}"
                     if st.session_state.get(part_last_preset_key) != picked_dur_preset:
@@ -1277,14 +1259,10 @@ def render_page(
                     key=f"batch_up_{proj['id']}",
                 )
                 if batch_files:
-                    shot_by_idx = {s["order_index"]: s for s in shots}
-                    matched, unmatched = [], []
-                    for uf in batch_files:
-                        num = extract_shot_number(uf.name)
-                        if num and num in shot_by_idx:
-                            matched.append((num, uf, shot_by_idx[num]))
-                        else:
-                            unmatched.append(uf.name)
+                    matched, unmatched = match_batch_video_files(
+                        [(uf.name, uf) for uf in batch_files],
+                        shots,
+                    )
 
                     if matched:
                         preview_lines = ", ".join(f"{uf.name} → 第 {num:02d} 鏡" for num, uf, _ in sorted(matched, key=lambda x: x[0]))
@@ -1470,12 +1448,7 @@ def render_page(
                 st.divider()
                 st.markdown("#### 📝 步驟 B-1：雙模式智慧台灣繁體字幕")
                 sub_col1, sub_col2 = st.columns(2)
-                used_char_names = [
-                    char_map[cid]["name"]
-                    for s in shots
-                    for cid in s.get("character_ids", [])
-                    if cid in char_map
-                ]
+                used_char_names = collect_used_character_names(shots, char_map)
 
                 with sub_col1:
                     use_whisper_align = st.checkbox(
@@ -1516,7 +1489,7 @@ def render_page(
                         disabled=not IS_FULL_MODE,
                         key=f"sub_m2_{proj['id']}",
                     ):
-                        dialogue_hints = " ".join(s["dialogue"].strip() for s in shots if s.get("dialogue"))
+                        dialogue_hints = build_dialogue_hints(shots)
                         with st.spinner("Faster-Whisper 正在聽寫純人聲母帶..."):
                             try:
                                 srt_text = subtitle_engine.transcribe_video_to_srt(
@@ -1544,8 +1517,7 @@ def render_page(
                 st.session_state[f"srt_edit_{proj['id']}"] = edited_srt
 
                 sf_c1, sf_c2, sf_c3 = st.columns(3)
-                default_fs = 52 if proj_ratio == "9:16" else 56
-                default_mv = 220 if proj_ratio == "9:16" else 65
+                default_fs, default_mv = default_subtitle_layout(proj_ratio)
                 font_size = sf_c1.slider("字體大小", 36, 80, default_fs, 2, key=f"fs_{proj['id']}")
                 margin_v = sf_c2.slider("距離底部高度", 30, 350, default_mv, 10, key=f"mv_{proj['id']}")
                 fade_ms = sf_c3.slider("進出場淡入淡出 (ms)", 0, 300, 120, 20, key=f"fad_{proj['id']}")
@@ -1590,7 +1562,7 @@ def render_page(
             )
             burn_subtitles = opt_4.checkbox(
                 "💬 燒錄動態繁體字幕",
-                value=bool(edited_srt.strip()),
+                value=should_burn_subtitles(edited_srt),
                 key=f"burn_sub_{proj['id']}",
             )
 
