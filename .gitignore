@@ -1,0 +1,9 @@
+.env
+studio.db
+projects/
+assets/
+.venv_p123/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
