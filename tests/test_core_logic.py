@@ -11,6 +11,7 @@ from core.storyboard_params import (
     build_duration_hints,
     compute_partial_scene_shot_default,
     compute_recommended_shots_for_preset,
+    prioritize_keyframe_refs,
     resolve_asset_selection,
     resolve_shot_dialogue_mode,
 )
@@ -391,3 +392,51 @@ def test_resolve_shot_dialogue_mode():
     assert resolve_shot_dialogue_mode(None, "全部鏡頭附帶", "Runway") == (True, False)
     assert resolve_shot_dialogue_mode("global", "全部改畫外音 (off-screen)", "Google Flow") == (True, True)
     assert resolve_shot_dialogue_mode("global", "全部隱藏台詞", "Google Flow") == (False, False)
+
+
+def test_prioritize_keyframe_refs_prevents_silent_truncation(tmp_path: Path):
+    def _mk_img(name: str) -> str:
+        p = tmp_path / name
+        p.write_bytes(b"img")
+        return str(p)
+
+    char_map = {
+        1: {"id": 1, "name": "客廳", "asset_type": "location", "en_alias": "living room", "ref_images": [_mk_img("loc.png")]},
+        2: {"id": 2, "name": "路人A", "asset_type": "character", "en_alias": "passerby a", "ref_images": [_mk_img("a.png")]},
+        3: {"id": 3, "name": "路人B", "asset_type": "character", "en_alias": "passerby b", "ref_images": [_mk_img("b.png")]},
+        4: {"id": 4, "name": "咖啡杯", "asset_type": "prop", "en_alias": "red mug", "ref_images": [_mk_img("mug.png")]},
+        5: {"id": 5, "name": "阿傑", "asset_type": "character", "en_alias": "tired office worker", "ref_images": [_mk_img("ajie.png")]},
+        6: {"id": 6, "name": "路人C", "asset_type": "character", "en_alias": "passerby c", "ref_images": [_mk_img("c.png")]},
+    }
+    shot = {
+        "location_id": 1,
+        "speaker_id": 5,
+        "character_ids": [2, 3, 4, 5, 6],
+        "start_frame_prompt": "A red mug sits on the table while tired office worker speaks.",
+    }
+    plan = prioritize_keyframe_refs(shot, char_map, max_refs=4, check_exists=True)
+    # Priority: location (1) -> speaker (5) -> start_frame mentioned (4) -> remaining first (2)
+    assert [a["id"] for a in plan["selected_assets"]] == [1, 5, 4, 2]
+    assert [a["id"] for a in plan["dropped_assets"]] == [3, 6]
+    assert plan["truncated"] is True
+    assert plan["total_candidates"] == 6
+
+    cont = _mk_img("prev_last.jpg")
+    plan_cont = prioritize_keyframe_refs(shot, char_map, max_refs=4, check_exists=True, continuity_ref_path=cont)
+    assert plan_cont["ref_paths"][0] == cont
+    assert len(plan_cont["ref_paths"]) == 4
+    assert [a["id"] for a in plan_cont["selected_assets"]] == [1, 5, 4]
+    assert plan_cont["truncated"] is True
+
+    # Edge cases: empty start_frame_prompt, Chinese name mention, missing ref file skipped
+    char_map[7] = {"id": 7, "name": "智慧音箱（小美）", "asset_type": "prop", "en_alias": "smart speaker", "ref_images": [_mk_img("spk.png")]}
+    char_map[8] = {"id": 8, "name": "缺圖角色", "asset_type": "character", "en_alias": "", "ref_images": [str(tmp_path / "missing.png")]}
+    shot_zh = {
+        "location_id": 1,
+        "character_ids": [2, 7, 8],
+        "start_frame_prompt": "智慧音箱放在桌上",
+    }
+    plan_zh = prioritize_keyframe_refs(shot_zh, char_map, max_refs=2, check_exists=True)
+    assert [a["id"] for a in plan_zh["selected_assets"]] == [1, 7]
+    plan_empty_sf = prioritize_keyframe_refs({"character_ids": [2, 3]}, char_map, max_refs=4, check_exists=False)
+    assert [a["id"] for a in plan_empty_sf["selected_assets"]] == [2, 3]

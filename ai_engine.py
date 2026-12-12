@@ -3,6 +3,7 @@ import mimetypes
 from pathlib import Path
 import re
 
+from core.storyboard_params import prioritize_keyframe_refs
 from core.subtitle_params import parse_dialogue_beats, parse_timecode_range
 
 AI_PLATFORMS = [
@@ -1173,20 +1174,61 @@ def generate_keyframe_image(
     ref_image_paths: list[str],
     aspect_ratio: str = "16:9",
     output_path: Path | None = None,
+    shot: dict | None = None,
+    char_map: dict[int, dict] | None = None,
+    continuity_ref_path: str | None = None,
 ) -> bytes:
-    """使用 Gemini 影像生成模型，結合參考圖與首幀生圖 Prompt 產出靜態關鍵幀圖。"""
+    """使用 Gemini 影像生成模型，結合參考圖（優先序防截斷＋同場連戲參考）與首幀生圖 Prompt 產出靜態關鍵幀圖。"""
     from google import genai
     from google.genai import types
 
     client = genai.Client(api_key=api_key)
     contents: list = []
 
-    valid_paths = [Path(p) for p in ref_image_paths if p and Path(p).exists()][:4]
+    valid_cont = (
+        Path(continuity_ref_path)
+        if continuity_ref_path and Path(continuity_ref_path).exists()
+        else None
+    )
+    if shot is not None and char_map is not None:
+        plan = prioritize_keyframe_refs(
+            shot,
+            char_map,
+            max_refs=4,
+            check_exists=True,
+            continuity_ref_path=str(valid_cont) if valid_cont else None,
+        )
+        valid_paths = [Path(p) for p in plan["ref_paths"]]
+    else:
+        ordered_paths: list[Path] = []
+        seen_resolved: set[Path] = set()
+        if valid_cont is not None:
+            ordered_paths.append(valid_cont)
+            seen_resolved.add(valid_cont.resolve())
+        for raw_p in ref_image_paths:
+            if not raw_p:
+                continue
+            p = Path(raw_p)
+            if not p.exists():
+                continue
+            res = p.resolve()
+            if res not in seen_resolved:
+                ordered_paths.append(p)
+                seen_resolved.add(res)
+        valid_paths = ordered_paths[:4]
+
     if valid_paths:
         contents.append(
             "Use the attached reference images strictly to preserve the exact character faces, "
             "outfits, appliance designs, and room layout/materials:\n"
         )
+        if valid_cont is not None:
+            contents.append(
+                "Continuity reference (first attached image from the previous shot in the same scene): "
+                "preserve lighting, color temperature, and prop placement from the previous shot, "
+                "while switching camera angle and shot scale strictly per this shot's composition prompt. "
+                "延續前鏡光影、色溫與道具陳設位置，但依本鏡構圖切換機位與景別。\n"
+            )
         for p in valid_paths:
             mime, _ = mimetypes.guess_type(str(p))
             contents.append(types.Part.from_bytes(data=p.read_bytes(), mime_type=mime or "image/jpeg"))

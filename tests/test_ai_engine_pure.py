@@ -403,3 +403,65 @@ def test_speech_rate_overload_warning_and_system_prompt():
     }
     w_plain = ai_engine.detect_shot_warnings(fast_plain, char_map, include_dialogue=True)
     assert any("語速超載警示" in w for w in w_plain)
+
+
+def test_generate_keyframe_image_continuity_and_cap(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    cont = tmp_path / "prev_last.jpg"
+    cont.write_bytes(b"cont")
+    refs = []
+    for i in range(5):
+        p = tmp_path / f"ref_{i}.png"
+        p.write_bytes(f"r{i}".encode())
+        refs.append(str(p))
+
+    captured = {}
+
+    class _FakePart:
+        @staticmethod
+        def from_bytes(data, mime_type):
+            return ("part", len(data), mime_type)
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            captured["contents"] = contents
+            inline = types.SimpleNamespace(data=b"generated_png")
+            part = types.SimpleNamespace(inline_data=inline)
+            cand = types.SimpleNamespace(content=types.SimpleNamespace(parts=[part]))
+            return types.SimpleNamespace(candidates=[cand])
+
+    class _FakeClient:
+        def __init__(self, api_key):
+            self.models = _FakeModels()
+
+    fake_types = types.SimpleNamespace(
+        Part=_FakePart,
+        GenerateContentConfig=lambda **kw: kw,
+        ImageConfig=lambda **kw: kw,
+    )
+    fake_genai = types.SimpleNamespace(Client=_FakeClient, types=fake_types)
+    fake_google = types.SimpleNamespace(genai=fake_genai)
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    out_path = tmp_path / "out.png"
+    img_bytes = ai_engine.generate_keyframe_image(
+        api_key="test-key",
+        image_model="gemini-3.1-flash-image",
+        prompt_text="hero shot prompt",
+        ref_image_paths=refs,
+        aspect_ratio="16:9",
+        output_path=out_path,
+        continuity_ref_path=str(cont),
+    )
+    assert img_bytes == b"generated_png"
+    assert out_path.read_bytes() == b"generated_png"
+
+    parts = [c for c in captured["contents"] if isinstance(c, tuple) and c[0] == "part"]
+    texts = [c for c in captured["contents"] if isinstance(c, str)]
+    assert len(parts) == 4
+    assert any("延續前鏡光影、色溫與道具陳設位置" in t for t in texts)

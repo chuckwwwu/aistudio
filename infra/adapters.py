@@ -113,6 +113,7 @@ class RealAIEngine:
         ref_image_paths: list[str],
         aspect_ratio: str,
         output_path: Path,
+        continuity_ref_path: str | None = None,
     ) -> Path:
         return self._mod.generate_keyframe_image(
             api_key=api_key,
@@ -121,6 +122,7 @@ class RealAIEngine:
             ref_image_paths=ref_image_paths,
             aspect_ratio=aspect_ratio,
             output_path=output_path,
+            continuity_ref_path=continuity_ref_path,
         )
 
 

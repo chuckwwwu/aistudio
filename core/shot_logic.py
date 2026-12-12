@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import Any, Callable
 
 from core.file_utils import ScannedVideoFile, safe_unlink_file
-from core.protocols import DBProtocol
+from core.protocols import AIEngineProtocol, DBProtocol, VideoEngineProtocol
+from core.storyboard_params import prioritize_keyframe_refs
 
 
 def delete_shot_keyframe(db: DBProtocol, shot_id: int, kf_path: str) -> bool:
@@ -237,5 +238,155 @@ def commit_batch_clip_imports(
         "imported_shot_ids": imported_shot_ids,
         "imported_paths": imported_paths,
         "moved_inbox_files": moved_inbox_files,
+        "errors": errors,
+    }
+
+
+def should_default_scene_continuity(
+    shot: dict[str, Any],
+    prev_shot: dict[str, Any] | None,
+) -> bool:
+    """同 scene_id 且上一鏡有尾幀（clip_path）或首幀（keyframe_path）時預設開啟同場連戲參考。"""
+    if not prev_shot:
+        return False
+    cur_sc = (shot.get("scene_id") or "").strip()
+    prev_sc = (prev_shot.get("scene_id") or "").strip()
+    if not cur_sc or cur_sc != prev_sc:
+        return False
+    prev_clip = (prev_shot.get("clip_path") or "").strip()
+    if prev_clip and Path(prev_clip).exists():
+        return True
+    prev_kf = (prev_shot.get("keyframe_path") or "").strip()
+    return bool(prev_kf and Path(prev_kf).exists())
+
+
+def resolve_continuity_ref_image(
+    prev_shot: dict[str, Any] | None,
+    kf_dir: Path,
+    video_engine: VideoEngineProtocol | None = None,
+    default_tail_cut: float = 0.0,
+) -> str | None:
+    """取得上一鏡連戲參考圖：優先擷取上一鏡尾幀，無則退回上一鏡首幀圖。"""
+    if not prev_shot:
+        return None
+    prev_clip = (prev_shot.get("clip_path") or "").strip()
+    if prev_clip and Path(prev_clip).exists() and video_engine is not None:
+        clip_p = Path(prev_clip)
+        kf_dir.mkdir(parents=True, exist_ok=True)
+        cont_path = kf_dir / f"_cont_prev_{prev_shot['id']}.jpg"
+        try:
+            need_extract = not cont_path.exists() or cont_path.stat().st_mtime_ns < clip_p.stat().st_mtime_ns
+            if need_extract:
+                video_engine.extract_last_frame(
+                    video_path=clip_p,
+                    output_image_path=cont_path,
+                    trim_start=float(prev_shot.get("trim_start") or 0.0),
+                    trim_end=float(prev_shot.get("trim_end") or 0.0),
+                    default_tail_cut=default_tail_cut,
+                )
+            if cont_path.exists():
+                return str(cont_path)
+        except Exception:
+            pass
+    prev_kf = (prev_shot.get("keyframe_path") or "").strip()
+    if prev_kf and Path(prev_kf).exists():
+        return prev_kf
+    return None
+
+
+def batch_generate_missing_keyframes(
+    db: DBProtocol,
+    ai_engine: AIEngineProtocol,
+    video_engine: VideoEngineProtocol | None,
+    shots: list[dict[str, Any]],
+    char_map: dict[int, dict[str, Any]],
+    kf_dir: Path,
+    api_key: str,
+    image_model: str,
+    style_prompt: str,
+    aspect_ratio: str = "16:9",
+    scene_filter: str = "__ALL__",
+    use_scene_continuity: bool = True,
+    default_tail_cut: float = 0.0,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """循序批次補齊未生成首幀圖的分鏡，已生成者略過、單鏡失敗跳過不中斷。"""
+    ordered = [dict(s) for s in sorted(shots, key=lambda item: int(item.get("order_index") or 0))]
+    kf_dir.mkdir(parents=True, exist_ok=True)
+
+    targets: list[tuple[int, dict[str, Any]]] = []
+    skipped_count = 0
+    for idx, s in enumerate(ordered):
+        sc = (s.get("scene_id") or "").strip()
+        if scene_filter != "__ALL__" and sc != scene_filter:
+            continue
+        kf = (s.get("keyframe_path") or "").strip()
+        if kf and Path(kf).exists():
+            skipped_count += 1
+            continue
+        targets.append((idx, s))
+
+    total_missing = len(targets)
+    generated_shot_ids: list[int] = []
+    errors: list[str] = []
+
+    for step_idx, (orig_pos, shot) in enumerate(targets, start=1):
+        shot_id = int(shot["id"])
+        order_idx = int(shot.get("order_index") or step_idx)
+        if progress_cb is not None:
+            progress_cb(step_idx - 1, total_missing, f"正在生成第 {order_idx:02d} 鏡首幀圖（{step_idx}/{total_missing}）...")
+
+        prev_shot = ordered[orig_pos - 1] if orig_pos > 0 else None
+        cont_path: str | None = None
+        if use_scene_continuity and should_default_scene_continuity(shot, prev_shot):
+            cont_path = resolve_continuity_ref_image(
+                prev_shot,
+                kf_dir=kf_dir,
+                video_engine=video_engine,
+                default_tail_cut=default_tail_cut,
+            )
+
+        ref_plan = prioritize_keyframe_refs(
+            shot,
+            char_map,
+            max_refs=4,
+            check_exists=True,
+            continuity_ref_path=cont_path,
+        )
+        kf_prompt = ai_engine.build_platform_prompt(
+            style_prompt=style_prompt,
+            shot=shot,
+            char_map=char_map,
+            source_ai="Google Flow",
+            lang="en",
+            include_dialogue=False,
+            aspect_ratio=aspect_ratio,
+            prompt_mode="keyframe_image",
+        )
+        dest_kf = kf_dir / f"shot_{order_idx:03d}_id{shot_id}.png"
+        try:
+            ai_engine.generate_keyframe_image(
+                api_key=api_key,
+                image_model=image_model,
+                prompt_text=kf_prompt,
+                ref_image_paths=ref_plan["ref_paths"],
+                aspect_ratio=aspect_ratio,
+                output_path=dest_kf,
+                continuity_ref_path=cont_path,
+            )
+            db.update_shot(shot_id, keyframe_path=str(dest_kf))
+            ordered[orig_pos]["keyframe_path"] = str(dest_kf)
+            generated_shot_ids.append(shot_id)
+        except Exception as exc:
+            errors.append(f"第 {order_idx:02d} 鏡失敗：{exc}")
+
+    if progress_cb is not None and total_missing > 0:
+        progress_cb(total_missing, total_missing, f"批次首幀補齊完成（成功 {len(generated_shot_ids)} / {total_missing}）")
+
+    return {
+        "generated_count": len(generated_shot_ids),
+        "generated_shot_ids": generated_shot_ids,
+        "skipped_count": skipped_count,
+        "failed_count": len(errors),
         "errors": errors,
     }

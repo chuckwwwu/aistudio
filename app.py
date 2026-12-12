@@ -25,6 +25,7 @@ from core.protocols import (
     VideoEngineProtocol,
 )
 from core.shot_logic import (
+    batch_generate_missing_keyframes,
     commit_batch_clip_imports,
     delete_shot_clip as core_delete_shot_clip,
     delete_shot_keyframe as core_delete_shot_keyframe,
@@ -33,11 +34,14 @@ from core.shot_logic import (
     get_project_inbox_dir,
     load_imported_download_fingerprints,
     persist_project_media_file,
+    resolve_continuity_ref_image,
+    should_default_scene_continuity,
 )
 from core.storyboard_params import (
     build_duration_hints,
     compute_partial_scene_shot_default,
     compute_recommended_shots_for_preset,
+    prioritize_keyframe_refs,
     resolve_asset_selection,
     resolve_shot_dialogue_mode,
 )
@@ -321,6 +325,36 @@ def render_shot_card(
                             st.error(f"擷取尾幀失敗：{e}")
 
             with kf_btn3:
+                has_prev_visual = bool(
+                    prev_shot and (
+                        (prev_shot.get("clip_path") and Path(prev_shot["clip_path"]).exists())
+                        or (prev_shot.get("keyframe_path") and Path(prev_shot["keyframe_path"]).exists())
+                    )
+                )
+                use_continuity = st.checkbox(
+                    "🔗 同場連戲參考",
+                    value=should_default_scene_continuity(shot, prev_shot),
+                    disabled=not has_prev_visual,
+                    help="自動帶入上一鏡尾幀（無尾幀則用上一鏡首幀）作為光影／色溫／陳設連戲參考",
+                    key=f"kf_cont_{shot_id}",
+                )
+                preview_cont_path = None
+                if use_continuity and prev_shot:
+                    pkf = (prev_shot.get("keyframe_path") or "").strip()
+                    pclip = (prev_shot.get("clip_path") or "").strip()
+                    if pkf and Path(pkf).exists():
+                        preview_cont_path = pkf
+                    elif pclip and Path(pclip).exists():
+                        preview_cont_path = pclip
+
+                ref_plan = prioritize_keyframe_refs(
+                    shot,
+                    char_map,
+                    max_refs=4,
+                    check_exists=True,
+                    continuity_ref_path=preview_cont_path,
+                )
+
                 if st.button("🎨 API 一鍵生成首幀圖", key=f"kf_gen_{shot_id}"):
                     if not api_key:
                         st.error("請先在左側欄填入 Gemini API Key！")
@@ -335,11 +369,23 @@ def render_shot_card(
                             aspect_ratio=proj_ratio,
                             prompt_mode="keyframe_image",
                         )
-                        ref_img_paths = [
-                            a["ref_images"][0]
-                            for a in rec_refs
-                            if a.get("ref_images") and Path(a["ref_images"][0]).exists()
-                        ]
+                        cont_path = (
+                            resolve_continuity_ref_image(
+                                prev_shot,
+                                kf_dir=kf_dir,
+                                video_engine=video_engine,
+                                default_tail_cut=default_tail_cut,
+                            )
+                            if use_continuity
+                            else None
+                        )
+                        exec_plan = prioritize_keyframe_refs(
+                            shot,
+                            char_map,
+                            max_refs=4,
+                            check_exists=True,
+                            continuity_ref_path=cont_path,
+                        )
                         dest_kf = kf_dir / f"shot_{shot['order_index']:03d}_id{shot_id}.png"
                         with st.spinner(f"正在以 {image_model_name} 合成首幀圖..."):
                             try:
@@ -347,15 +393,33 @@ def render_shot_card(
                                     api_key=api_key,
                                     image_model=image_model_name,
                                     prompt_text=kf_prompt,
-                                    ref_image_paths=ref_img_paths,
+                                    ref_image_paths=exec_plan["ref_paths"],
                                     aspect_ratio=proj_ratio,
                                     output_path=dest_kf,
+                                    continuity_ref_path=cont_path,
                                 )
                                 db.update_shot(shot_id, keyframe_path=str(dest_kf))
                                 st.session_state[kf_ver_key] = kf_ver + 1
                                 st.rerun(scope="fragment")
                             except Exception as e:
                                 st.error(f"首幀生圖失敗：{e}")
+
+            if ref_plan["truncated"]:
+                dropped_names = "、".join(a["name"] for a in ref_plan["dropped_assets"])
+                st.warning(
+                    f"⚠️ 本鏡候選參考圖共 {ref_plan['total_candidates']} 張，已依「場景 → 發話者 → 首幀提及」排序取前 4 張送出（略過：{dropped_names}）。"
+                )
+                sent_items: list[tuple[str, str]] = []
+                if ref_plan["continuity_ref_path"]:
+                    sent_items.append(("🔗 上一鏡連戲", ref_plan["continuity_ref_path"]))
+                for a in ref_plan["selected_assets"]:
+                    sent_items.append((a["name"], a["ref_images"][0]))
+                if sent_items:
+                    sent_cols = st.columns(len(sent_items))
+                    for sc_col, (lbl, img_p) in zip(sent_cols, sent_items):
+                        sc_col.caption(lbl)
+                        if Path(img_p).exists():
+                            sc_col.image(img_p, width=90)
 
             if has_kf:
                 st.image(kf_path, caption=f"第 {shot['order_index']:02d} 鏡鎖定首幀圖（推薦切換為「🎬 圖生影」模式）", width=300)
@@ -1258,6 +1322,79 @@ def render_page(
 
             done_count = sum(1 for s in shots if s["clip_path"] and Path(s["clip_path"]).exists())
             st.progress(done_count / max(len(shots), 1), text=f"收片進度：{done_count} / {len(shots)} 鏡")
+
+            # ==========================================
+            # 批次補齊本場次／全專案未生成首幀圖
+            # ==========================================
+            if shots:
+                with st.expander("🎨 批次補齊本場次／全專案未生成首幀圖", expanded=False):
+                    kf_notice = st.session_state.pop(f"batch_kf_notice_{proj['id']}", None)
+                    if kf_notice:
+                        n_lvl, n_txt = kf_notice
+                        getattr(st, n_lvl, st.info)(n_txt)
+
+                    kf_scene_vals = sorted({(s.get("scene_id") or "").strip() for s in shots if (s.get("scene_id") or "").strip()})
+                    kf_scene_opts = ["全專案 (__ALL__)"] + kf_scene_vals
+                    bk_c1, bk_c2, bk_c3 = st.columns([1.5, 1.5, 1.2], vertical_alignment="bottom")
+                    picked_kf_sc = bk_c1.selectbox("補齊範圍", kf_scene_opts, key=f"bkf_sc_{proj['id']}")
+                    bk_cont = bk_c2.checkbox(
+                        "🔗 同場次自動啟用連戲參考",
+                        value=True,
+                        key=f"bkf_cont_{proj['id']}",
+                    )
+                    kf_sc_arg = "__ALL__" if picked_kf_sc.startswith("全專案") else picked_kf_sc
+                    scoped_shots = [
+                        s for s in shots
+                        if kf_sc_arg == "__ALL__" or (s.get("scene_id") or "").strip() == kf_sc_arg
+                    ]
+                    missing_kf_cnt = sum(
+                        1 for s in scoped_shots
+                        if not ((s.get("keyframe_path") or "").strip() and Path(s["keyframe_path"]).exists())
+                    )
+                    st.caption(
+                        f"目前範圍共 {len(scoped_shots)} 鏡：待補齊 **{missing_kf_cnt}** 鏡，已有首幀 **{len(scoped_shots) - missing_kf_cnt}** 鏡（將自動略過）。"
+                    )
+                    if bk_c3.button(
+                        "🎨 開始批次補齊首幀圖",
+                        type="primary",
+                        disabled=missing_kf_cnt == 0,
+                        width="stretch",
+                        key=f"bkf_go_{proj['id']}",
+                    ):
+                        if not api_key:
+                            st.error("請先在左側欄填入 Gemini API Key！")
+                        else:
+                            kf_prog = st.progress(0.0, text="準備批次生成首幀圖...")
+
+                            def _kf_prog_cb(done_n: int, total_n: int, msg: str):
+                                kf_prog.progress(done_n / max(total_n, 1), text=msg)
+
+                            res = batch_generate_missing_keyframes(
+                                db=db,
+                                ai_engine=ai_engine,
+                                video_engine=video_engine,
+                                shots=shots,
+                                char_map=char_map,
+                                kf_dir=kf_dir,
+                                api_key=api_key,
+                                image_model=image_model_name,
+                                style_prompt=proj["style_prompt"],
+                                aspect_ratio=proj.get("aspect_ratio", "16:9"),
+                                scene_filter=kf_sc_arg,
+                                use_scene_continuity=bk_cont,
+                                default_tail_cut=float(proj.get("default_tail_cut") or 0.0),
+                                progress_cb=_kf_prog_cb,
+                            )
+                            summary = (
+                                f"批次首幀完成：成功 {res['generated_count']} 鏡、"
+                                f"略過已有 {res['skipped_count']} 鏡、失敗 {res['failed_count']} 鏡。"
+                            )
+                            if res["errors"]:
+                                summary += "\n" + "；".join(res["errors"][:3])
+                                st.session_state[f"batch_kf_notice_{proj['id']}"] = ("warning", summary)
+                            else:
+                                st.session_state[f"batch_kf_notice_{proj['id']}"] = ("success", summary)
+                            st.rerun()
 
             # ==========================================
             # 批次依場次綁定固定場景（免重拆 45 鏡）

@@ -210,3 +210,80 @@ def test_commit_batch_clip_imports_validation_and_error_handling(tmp_path: Path)
     res = commit_batch_clip_imports(mock_db, 9, [(missing_cand, s1)])
     assert res["imported_count"] == 0
     assert len(res["errors"]) == 1
+
+
+def test_continuity_and_batch_generate_missing_keyframes(tmp_path: Path):
+    from unittest.mock import MagicMock
+    from core.protocols import AIEngineProtocol, DBProtocol, VideoEngineProtocol
+    from core.shot_logic import (
+        batch_generate_missing_keyframes,
+        resolve_continuity_ref_image,
+        should_default_scene_continuity,
+    )
+
+    kf_dir = tmp_path / "keyframes"
+    kf_dir.mkdir()
+    existing_kf = kf_dir / "shot_001_id1.png"
+    existing_kf.write_bytes(b"kf1")
+    prev_clip = tmp_path / "clip1.mp4"
+    prev_clip.write_bytes(b"mp4")
+
+    s1 = {"id": 1, "order_index": 1, "scene_id": "S01", "keyframe_path": str(existing_kf), "clip_path": "", "character_ids": []}
+    s2 = {"id": 2, "order_index": 2, "scene_id": "S01", "keyframe_path": "", "clip_path": "", "character_ids": []}
+    s3 = {"id": 3, "order_index": 3, "scene_id": "S01", "keyframe_path": "", "clip_path": "", "character_ids": []}
+    s4 = {"id": 4, "order_index": 4, "scene_id": "S02", "keyframe_path": "", "clip_path": "", "character_ids": []}
+
+    assert should_default_scene_continuity(s2, s1) is True
+    assert should_default_scene_continuity(s4, s1) is False
+    assert should_default_scene_continuity(s2, None) is False
+
+    # resolve_continuity_ref_image: clip extraction preferred, falls back to keyframe_path on error
+    mock_ve = MagicMock(spec=VideoEngineProtocol)
+    def _fake_extract(video_path, output_image_path, **kwargs):
+        output_image_path.write_bytes(b"last_frame")
+        return output_image_path
+    mock_ve.extract_last_frame.side_effect = _fake_extract
+    s1_with_clip = dict(s1, clip_path=str(prev_clip))
+    cont_img = resolve_continuity_ref_image(s1_with_clip, kf_dir, video_engine=mock_ve)
+    assert cont_img is not None and Path(cont_img).name == "_cont_prev_1.jpg"
+
+    mock_ve_fail = MagicMock(spec=VideoEngineProtocol)
+    mock_ve_fail.extract_last_frame.side_effect = RuntimeError("ffmpeg err")
+    assert resolve_continuity_ref_image(s1_with_clip, kf_dir / "sub", video_engine=mock_ve_fail) == str(existing_kf)
+
+    # batch_generate_missing_keyframes: skips s1, generates s2 (with continuity from s1), fails s3, generates s4 (no continuity across scenes)
+    mock_db = MagicMock(spec=DBProtocol)
+    mock_ai = MagicMock(spec=AIEngineProtocol)
+    mock_ai.build_platform_prompt.return_value = "keyframe prompt"
+    recorded_conts: list[str | None] = []
+
+    def _fake_gen(api_key, image_model, prompt_text, ref_image_paths, aspect_ratio, output_path, continuity_ref_path=None):
+        recorded_conts.append(continuity_ref_path)
+        if output_path.name.endswith("id3.png"):
+            raise RuntimeError("quota exceeded")
+        output_path.write_bytes(b"new_kf")
+        return output_path
+
+    mock_ai.generate_keyframe_image.side_effect = _fake_gen
+    progress_calls: list[tuple[int, int]] = []
+
+    res = batch_generate_missing_keyframes(
+        db=mock_db,
+        ai_engine=mock_ai,
+        video_engine=mock_ve,
+        shots=[s1, s2, s3, s4],
+        char_map={},
+        kf_dir=kf_dir,
+        api_key="k",
+        image_model="m",
+        style_prompt="Anime",
+        scene_filter="__ALL__",
+        use_scene_continuity=True,
+        progress_cb=lambda d, t, msg: progress_calls.append((d, t)),
+    )
+    assert res["skipped_count"] == 1
+    assert res["generated_shot_ids"] == [2, 4]
+    assert res["failed_count"] == 1
+    assert len(res["errors"]) == 1
+    assert recorded_conts == [str(existing_kf), str(kf_dir / "shot_002_id2.png"), None]
+    assert progress_calls[-1] == (3, 3)

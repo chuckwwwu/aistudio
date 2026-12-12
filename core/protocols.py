@@ -70,6 +70,7 @@ class AIEngineProtocol(Protocol):
         ref_image_paths: list[str],
         aspect_ratio: str,
         output_path: Path,
+        continuity_ref_path: str | None = None,
     ) -> Path: ...
 
 

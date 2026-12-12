@@ -1,5 +1,7 @@
 """Pure storyboard parameter and duration-hint calculation helpers (zero Streamlit)."""
 
+from pathlib import Path
+import re
 from typing import Any
 
 from core.protocols import AIEngineProtocol
@@ -127,3 +129,88 @@ def resolve_shot_dialogue_mode(
     if global_dlg_mode == "全部改畫外音 (off-screen)":
         return True, True
     return False, False
+
+
+def _is_asset_mentioned_in_text(asset: dict[str, Any], text_lower: str) -> bool:
+    """檢查資產英文代稱或中文名稱是否出現在指定提示詞文字中。"""
+    if not text_lower:
+        return False
+    alias = (asset.get("en_alias") or "").strip().lower()
+    if alias:
+        if alias in text_lower:
+            return True
+        words = alias.split()
+        if len(words) >= 2 and " ".join(words[-2:]) in text_lower:
+            return True
+    name = (asset.get("name") or "").strip().lower()
+    if name:
+        if name in text_lower:
+            return True
+        base_name = re.split(r"[（(]", name, maxsplit=1)[0].strip()
+        if base_name and base_name in text_lower:
+            return True
+    return False
+
+
+def prioritize_keyframe_refs(
+    shot: dict[str, Any],
+    char_map: dict[int, dict[str, Any]],
+    max_refs: int = 4,
+    check_exists: bool = True,
+    continuity_ref_path: str | None = None,
+) -> dict[str, Any]:
+    """依「固定場景 → 本鏡發話者 → 首幀提及主體 → 其餘角色」排序參考圖並防靜默截斷。"""
+    candidate_ids: list[int] = []
+    seen: set[int] = set()
+    raw_ids = [shot.get("location_id"), shot.get("speaker_id"), *(shot.get("character_ids") or [])]
+    for cid in raw_ids:
+        if cid is None or cid not in char_map or cid in seen:
+            continue
+        asset = char_map[cid]
+        imgs = asset.get("ref_images") or []
+        if not imgs or not imgs[0]:
+            continue
+        if check_exists and not Path(imgs[0]).exists():
+            continue
+        candidate_ids.append(cid)
+        seen.add(cid)
+
+    loc_id = shot.get("location_id")
+    speaker_id = shot.get("speaker_id")
+    sf_lower = (shot.get("start_frame_prompt") or "").lower()
+
+    ranked_pairs: list[tuple[tuple[int, int], dict[str, Any]]] = []
+    for orig_idx, cid in enumerate(candidate_ids):
+        asset = char_map[cid]
+        if cid == loc_id or (asset.get("asset_type") or "character") == "location":
+            tier = 0
+        elif speaker_id is not None and cid == speaker_id:
+            tier = 1
+        elif _is_asset_mentioned_in_text(asset, sf_lower):
+            tier = 2
+        else:
+            tier = 3
+        ranked_pairs.append(((tier, orig_idx), asset))
+
+    ranked_pairs.sort(key=lambda item: item[0])
+    ranked_assets = [item[1] for item in ranked_pairs]
+
+    valid_cont: str | None = None
+    if continuity_ref_path:
+        cont_str = str(continuity_ref_path).strip()
+        if cont_str and (not check_exists or Path(cont_str).exists()):
+            valid_cont = cont_str
+
+    asset_limit = max(0, max_refs - (1 if valid_cont else 0))
+    selected_assets = ranked_assets[:asset_limit]
+    dropped_assets = ranked_assets[asset_limit:]
+    ref_paths = ([valid_cont] if valid_cont else []) + [str(a["ref_images"][0]) for a in selected_assets]
+
+    return {
+        "selected_assets": selected_assets,
+        "dropped_assets": dropped_assets,
+        "continuity_ref_path": valid_cont,
+        "ref_paths": ref_paths,
+        "truncated": len(dropped_assets) > 0,
+        "total_candidates": len(ranked_assets) + (1 if valid_cont else 0),
+    }
