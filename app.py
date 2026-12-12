@@ -1,3 +1,4 @@
+from datetime import datetime
 import math
 import os
 from pathlib import Path
@@ -5,13 +6,17 @@ import shutil
 import streamlit as st
 
 from core.file_utils import (
+    ScannedVideoFile,
     clear_saved_api_key,
+    detect_duplicate_target_orders,
     extract_shot_number,
     find_latest_downloaded_video,
     format_file_age,
+    format_file_size,
     load_saved_api_key,
-    match_batch_video_files,
+    plan_batch_video_matches,
     save_api_key_to_env,
+    scan_video_candidates,
 )
 from core.protocols import (
     AIEngineProtocol,
@@ -20,10 +25,13 @@ from core.protocols import (
     VideoEngineProtocol,
 )
 from core.shot_logic import (
+    commit_batch_clip_imports,
     delete_shot_clip as core_delete_shot_clip,
     delete_shot_keyframe as core_delete_shot_keyframe,
     delete_shot_voice as core_delete_shot_voice,
     delete_shot_with_files,
+    get_project_inbox_dir,
+    load_imported_download_fingerprints,
     persist_project_media_file,
 )
 from core.storyboard_params import (
@@ -465,7 +473,8 @@ def render_shot_card(
                                 old_clip.unlink(missing_ok=True)
                         except OSError:
                             pass
-                    shutil.copy2(latest_dl, dest)
+                    shutil.copyfile(latest_dl, dest)
+                    os.utime(dest, None)
                     db.update_shot(shot_id, clip_path=str(dest))
                     if not has_clip:
                         st.rerun(scope="app")
@@ -1249,35 +1258,254 @@ def render_page(
                         st.rerun()
 
             # ==========================================
-            # 批量多檔匯入區
+            # 批量多檔匯入區（單一入口：下載夾／專案收件匣／手動拖曳）
             # ==========================================
-            with st.expander("📦 批量匯入多支短片（僅配對 shot_01.mp4、s01.mp4 或 01_xxx.mp4 等明確鏡號）", expanded=False):
-                batch_files = st.file_uploader(
-                    "一次拖曳多支影片（支援 mp4 / mov / webm）",
-                    type=["mp4", "mov", "webm"],
-                    accept_multiple_files=True,
-                    key=f"batch_up_{proj['id']}",
-                )
-                if batch_files:
-                    matched, unmatched = match_batch_video_files(
-                        [(uf.name, uf) for uf in batch_files],
-                        shots,
+            with st.expander("📦 批量匯入多支短片（支援隨機檔名自動排隊＋手動下拉修正）", expanded=False):
+                notice_key = f"batch_notice_{proj['id']}"
+                notice = st.session_state.pop(notice_key, None)
+                if notice:
+                    n_level, n_msg = notice
+                    getattr(st, n_level, st.info)(n_msg)
+
+                if not shots:
+                    st.info("目前尚無分鏡，請先新增或由 AI 拆解分鏡後再進行批次收片。")
+                else:
+                    src_options = [
+                        "📥 掃描下載夾近期影片",
+                        "📂 掃描本專案收件匣",
+                        "⬆️ 手動拖曳多支影片",
+                    ]
+                    picked_src = st.segmented_control(
+                        "影片來源",
+                        src_options,
+                        default=src_options[0],
+                        key=f"batch_src_{proj['id']}",
                     )
+                    if picked_src is None:
+                        picked_src = src_options[0]
 
-                    if matched:
-                        preview_lines = ", ".join(f"{uf.name} → 第 {num:02d} 鏡" for num, uf, _ in sorted(matched, key=lambda x: x[0]))
-                        st.success(f"成功配對 {len(matched)} 支：{preview_lines}")
-                    if unmatched:
-                        st.warning(f"無法配對鏡號（將略過）：{', '.join(unmatched)}")
+                    candidates: list[ScannedVideoFile] = []
+                    scan_warnings: list[str] = []
+                    batch_up_ver_key = f"batch_up_ver_{proj['id']}"
+                    batch_up_ver = st.session_state.get(batch_up_ver_key, 0)
 
-                    if matched and st.button("✅ 確認批量匯入已配對影片", type="primary", key=f"batch_save_{proj['id']}"):
-                        for num, uf, s_obj in matched:
-                            ext = Path(uf.name).suffix or ".mp4"
-                            dest = clips_dir / f"shot_{num:03d}_id{s_obj['id']}{ext}"
-                            dest.write_bytes(uf.getvalue())
-                            db.update_shot(s_obj["id"], clip_path=str(dest))
-                        st.success(f"已匯入 {len(matched)} 支分鏡影片！")
-                        st.rerun()
+                    if picked_src == src_options[0]:
+                        dl_c1, dl_c2, dl_c3 = st.columns([2, 1.3, 1], vertical_alignment="bottom")
+                        age_label_map = {
+                            "近 2 小時": 7200.0,
+                            "近 24 小時": 86400.0,
+                            "不限時間（最近 20 支）": None,
+                        }
+                        picked_age = dl_c1.selectbox(
+                            "掃描時間範圍",
+                            list(age_label_map.keys()),
+                            index=0,
+                            key=f"batch_dl_age_{proj['id']}",
+                        )
+                        show_imported = dl_c2.toggle(
+                            "顯示已匯入",
+                            value=False,
+                            key=f"batch_dl_show_imp_{proj['id']}",
+                        )
+                        dl_c3.button(
+                            "🔄 重新掃描",
+                            key=f"batch_dl_refresh_{proj['id']}",
+                            width="stretch",
+                        )
+                        imported_fps = load_imported_download_fingerprints(db, proj["id"])
+                        exclude_fps = None if show_imported else imported_fps
+                        candidates, scan_warnings = scan_video_candidates(
+                            Path.home() / "Downloads",
+                            source="downloads",
+                            max_age_seconds=age_label_map[picked_age],
+                            max_count=20,
+                            exclude_fingerprints=exclude_fps,
+                        )
+                        if imported_fps and not show_imported:
+                            st.caption(
+                                f"已自動隱藏 {len(imported_fps)} 支本專案曾匯入的下載夾影片（可開啟「顯示已匯入」檢視）。"
+                            )
+                    elif picked_src == src_options[1]:
+                        inbox_dir = get_project_inbox_dir(db, proj["id"])
+                        in_c1, in_c2, in_c3 = st.columns([2.5, 1, 1], vertical_alignment="bottom")
+                        in_c1.caption(f"收件匣路徑：`{inbox_dir}`（匯入後原檔移至 `_imported/`）")
+                        if in_c2.button(
+                            "📂 開啟收件匣",
+                            key=f"batch_open_inbox_{proj['id']}",
+                            width="stretch",
+                        ):
+                            open_windows_folder(inbox_dir)
+                        in_c3.button(
+                            "🔄 重新掃描",
+                            key=f"batch_in_refresh_{proj['id']}",
+                            width="stretch",
+                        )
+                        candidates, scan_warnings = scan_video_candidates(
+                            inbox_dir,
+                            source="inbox",
+                            max_age_seconds=None,
+                            max_count=50,
+                        )
+                    else:
+                        batch_files = st.file_uploader(
+                            "一次拖曳多支影片（支援 mp4 / mov / webm）",
+                            type=["mp4", "mov", "webm"],
+                            accept_multiple_files=True,
+                            key=f"batch_up_{proj['id']}_{batch_up_ver}",
+                        )
+                        if batch_files:
+                            for idx, uf in enumerate(batch_files):
+                                uf_size = int(getattr(uf, "size", 0) or len(uf.getvalue()))
+                                candidates.append(
+                                    ScannedVideoFile(
+                                        name=uf.name,
+                                        path=None,
+                                        size=uf_size,
+                                        mtime_ns=idx,
+                                        source="upload",
+                                        payload=uf,
+                                    )
+                                )
+
+                    for warn in scan_warnings:
+                        st.warning(warn)
+
+                    if not candidates:
+                        st.caption("目前沒有待確認的影片候選項目。")
+                    else:
+                        existing_clip_orders = {
+                            int(s["order_index"])
+                            for s in shots
+                            if (s.get("clip_path") or "").strip() and Path(s["clip_path"]).exists()
+                        }
+                        shot_by_order = {int(s["order_index"]): s for s in shots}
+                        match_items = plan_batch_video_matches(
+                            candidates,
+                            shots,
+                            existing_clip_order_indices=existing_clip_orders,
+                        )
+                        target_options: list[int | None] = [None] + sorted(shot_by_order.keys())
+
+                        def _fmt_target(opt: int | None) -> str:
+                            if opt is None:
+                                return "未配對（略過不匯入）"
+                            tag = "已有影片⚠️" if opt in existing_clip_orders else "待收片"
+                            return f"第 {opt:02d} 鏡（{tag}）"
+
+                        preview_expanded_count = 0
+                        rows_state: list[tuple[bool, ScannedVideoFile, int | None]] = []
+
+                        for item in match_items:
+                            cand = item.candidate
+                            fp_id = cand.fingerprint_id
+                            with st.container(border=True):
+                                r_chk, r_info, r_tgt, r_prev = st.columns(
+                                    [0.35, 2.65, 1.8, 0.9],
+                                    vertical_alignment="center",
+                                )
+                                is_checked = r_chk.checkbox(
+                                    "選取",
+                                    value=(item.target_order_index is not None),
+                                    key=f"batch_chk_{proj['id']}_{fp_id}",
+                                    label_visibility="collapsed",
+                                )
+                                if cand.path is not None:
+                                    ts_str = datetime.fromtimestamp(cand.mtime_ns / 1e9).strftime("%m-%d %H:%M:%S")
+                                    time_str = f"{format_file_age(cand.path)} ({ts_str})"
+                                else:
+                                    time_str = "手動拖曳上傳"
+
+                                r_info.markdown(f"**`{cand.name}`**")
+                                r_info.caption(f"{format_file_size(cand.size)} ｜ {time_str} ｜ {item.reason}")
+
+                                default_idx = (
+                                    target_options.index(item.target_order_index)
+                                    if item.target_order_index in target_options
+                                    else 0
+                                )
+                                picked_order = r_tgt.selectbox(
+                                    "指定鏡號",
+                                    target_options,
+                                    index=default_idx,
+                                    format_func=_fmt_target,
+                                    key=f"batch_tgt_{proj['id']}_{fp_id}",
+                                    label_visibility="collapsed",
+                                )
+                                show_prev = r_prev.toggle(
+                                    "預覽",
+                                    value=False,
+                                    key=f"batch_prev_{proj['id']}_{fp_id}",
+                                )
+                                if show_prev:
+                                    if preview_expanded_count < 10:
+                                        preview_expanded_count += 1
+                                        if cand.path is not None and cand.path.exists():
+                                            st.video(str(cand.path))
+                                        elif cand.payload is not None:
+                                            st.video(cand.payload)
+                                    else:
+                                        st.caption("已達單次最多展開 10 支預覽上限，請先關閉其他預覽。")
+
+                                rows_state.append((is_checked, cand, picked_order))
+
+                        checked_rows = [(cand, tgt) for is_chk, cand, tgt in rows_state if is_chk]
+                        conflict_orders = detect_duplicate_target_orders(
+                            [(c.fingerprint_id, tgt) for c, tgt in checked_rows]
+                        )
+                        unassigned_checked = [c.name for c, tgt in checked_rows if tgt is None]
+                        overwrite_checked = sorted(
+                            {
+                                tgt
+                                for _, tgt in checked_rows
+                                if tgt is not None and tgt in existing_clip_orders
+                            }
+                        )
+
+                        if conflict_orders:
+                            st.error(
+                                "以下鏡號被重複指派，請修正後再確認："
+                                + "、".join(f"第 {o:02d} 鏡" for o in sorted(conflict_orders))
+                            )
+                        if unassigned_checked:
+                            st.warning(
+                                "已勾選但尚未指定鏡號（請指定鏡號或取消勾選）："
+                                + "、".join(unassigned_checked)
+                            )
+                        if overwrite_checked:
+                            st.warning(
+                                "注意：將覆寫以下已有影片的鏡頭："
+                                + "、".join(f"第 {o:02d} 鏡" for o in overwrite_checked)
+                            )
+
+                        can_confirm = bool(checked_rows) and not conflict_orders and not unassigned_checked
+                        if st.button(
+                            f"✅ 全部確認匯入（{len(checked_rows)} 支）",
+                            type="primary",
+                            disabled=not can_confirm,
+                            key=f"batch_save_{proj['id']}",
+                        ):
+                            assignments = [
+                                (cand, shot_by_order[tgt])
+                                for cand, tgt in checked_rows
+                                if tgt is not None
+                            ]
+                            res = commit_batch_clip_imports(db, proj["id"], assignments)
+                            for sid in res["imported_shot_ids"]:
+                                up_k = f"up_ver_{sid}"
+                                st.session_state[up_k] = st.session_state.get(up_k, 0) + 1
+                            if picked_src == src_options[2]:
+                                st.session_state[batch_up_ver_key] = batch_up_ver + 1
+                            if res["errors"]:
+                                st.session_state[notice_key] = (
+                                    "warning",
+                                    f"已匯入 {res['imported_count']} 支分鏡影片；另有警告/錯誤：{'；'.join(res['errors'])}",
+                                )
+                            else:
+                                st.session_state[notice_key] = (
+                                    "success",
+                                    f"已成功匯入 {res['imported_count']} 支分鏡影片！",
+                                )
+                            st.rerun(scope="app")
 
             # ==========================================
             # 分頁顯示分鏡列表（避免 50 鏡瀏覽器卡頓）

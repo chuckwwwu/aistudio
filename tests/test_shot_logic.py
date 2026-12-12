@@ -1,14 +1,23 @@
 """Unit tests for core.shot_logic (mocked DB, physical file cleanup verification)."""
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+from core.file_utils import ScannedVideoFile, scan_video_candidates
 from core.shot_logic import (
+    commit_batch_clip_imports,
     delete_shot_clip,
     delete_shot_keyframe,
     delete_shot_voice,
     delete_shot_with_files,
+    get_imported_downloads_path,
+    get_project_inbox_dir,
+    load_imported_download_fingerprints,
     persist_project_media_file,
+    save_shot_clip,
 )
 
 
@@ -103,3 +112,101 @@ def test_persist_project_media_file(tmp_path: Path):
     assert dest == tmp_path / "proj_5" / "media" / "bgm_path.mp3"
     assert dest.read_bytes() == b"mp3data"
     mock_db.update_project.assert_called_once_with(5, bgm_path=str(dest))
+
+
+def test_save_shot_clip_overwrites_different_ext_and_refreshes_mtime(tmp_path: Path):
+    mock_db = MagicMock()
+    mock_db.PROJ_DIR = tmp_path
+
+    clips_dir = tmp_path / "proj_1" / "clips"
+    clips_dir.mkdir(parents=True)
+    old_mov = clips_dir / "shot_001_id10.mov"
+    old_mov.write_bytes(b"old-mov-data")
+
+    src_mp4 = tmp_path / "downloads" / "flow_new.mp4"
+    src_mp4.parent.mkdir()
+    src_mp4.write_bytes(b"new-mp4-data")
+    # Set very old source mtime to verify copyfile + utime refreshes dest mtime
+    os.utime(src_mp4, (1_000_000, 1_000_000))
+    old_src_mtime_ns = src_mp4.stat().st_mtime_ns
+
+    shot = {"id": 10, "order_index": 1, "clip_path": str(old_mov)}
+    dest = save_shot_clip(mock_db, 1, shot, src_mp4.name, source_path=src_mp4)
+
+    assert dest == clips_dir / "shot_001_id10.mp4"
+    assert dest.read_bytes() == b"new-mp4-data"
+    assert not old_mov.exists()
+    assert dest.stat().st_mtime_ns > old_src_mtime_ns
+    mock_db.update_shot.assert_called_once_with(10, clip_path=str(dest))
+
+
+def test_commit_batch_clip_imports_downloads_and_inbox_lifecycle(tmp_path: Path):
+    mock_db = MagicMock()
+    mock_db.PROJ_DIR = tmp_path / "projects"
+
+    dl_dir = tmp_path / "Downloads"
+    dl_dir.mkdir()
+    dl_file = dl_dir / "random_flow_abc.mp4"
+    dl_file.write_bytes(b"dl-video")
+    dl_stat = dl_file.stat()
+
+    inbox_dir = get_project_inbox_dir(mock_db, 3)
+    inbox_dir.mkdir(parents=True)
+    in_file = inbox_dir / "jimeng_clip.webm"
+    in_file.write_bytes(b"inbox-video")
+    in_stat = in_file.stat()
+    # Pre-create collision file in _imported/ to test collision-safe renaming
+    imported_dir = inbox_dir / "_imported"
+    imported_dir.mkdir()
+    (imported_dir / "jimeng_clip.webm").write_bytes(b"earlier")
+
+    cand_dl = ScannedVideoFile("random_flow_abc.mp4", dl_file, dl_stat.st_size, dl_stat.st_mtime_ns, "downloads")
+    cand_in = ScannedVideoFile("jimeng_clip.webm", in_file, in_stat.st_size, in_stat.st_mtime_ns, "inbox")
+    cand_up = ScannedVideoFile("upload.mov", None, 4, 0, "upload", payload=b"up-v")
+
+    s1 = {"id": 11, "order_index": 1, "clip_path": ""}
+    s2 = {"id": 12, "order_index": 2, "clip_path": ""}
+    s3 = {"id": 13, "order_index": 3, "clip_path": ""}
+
+    res = commit_batch_clip_imports(mock_db, 3, [(cand_dl, s1), (cand_in, s2), (cand_up, s3)])
+
+    assert res["imported_count"] == 3
+    assert res["imported_shot_ids"] == [11, 12, 13]
+    assert res["errors"] == []
+
+    # Downloads source kept untouched, fingerprint persisted, next scan hides it
+    assert dl_file.exists()
+    fps = load_imported_download_fingerprints(mock_db, 3)
+    assert cand_dl.fingerprint in fps
+    dl_after, _ = scan_video_candidates(dl_dir, source="downloads", max_age_seconds=None, exclude_fingerprints=fps)
+    assert dl_after == []
+
+    # Inbox source moved to _imported/jimeng_clip_1.webm, next scan hides it
+    assert not in_file.exists()
+    assert (imported_dir / "jimeng_clip_1.webm").exists()
+    in_after, _ = scan_video_candidates(inbox_dir, source="inbox", max_age_seconds=None)
+    assert in_after == []
+
+
+def test_commit_batch_clip_imports_validation_and_error_handling(tmp_path: Path):
+    mock_db = MagicMock()
+    mock_db.PROJ_DIR = tmp_path / "projects"
+
+    # Corrupt imported_downloads.json degrades safely
+    fp_path = get_imported_downloads_path(mock_db, 9)
+    fp_path.parent.mkdir(parents=True)
+    fp_path.write_text("{corrupt json", encoding="utf-8")
+    assert load_imported_download_fingerprints(mock_db, 9) == set()
+
+    # Duplicate targets raise ValueError
+    c1 = ScannedVideoFile("a.mp4", None, 1, 1, "upload", payload=b"1")
+    c2 = ScannedVideoFile("b.mp4", None, 1, 2, "upload", payload=b"2")
+    s1 = {"id": 21, "order_index": 1, "clip_path": ""}
+    with pytest.raises(ValueError, match="同一鏡號"):
+        commit_batch_clip_imports(mock_db, 9, [(c1, s1), (c2, s1)])
+
+    # Missing source file degrades to per-item error without crashing
+    missing_cand = ScannedVideoFile("missing.mp4", tmp_path / "nope.mp4", 10, 1, "downloads")
+    res = commit_batch_clip_imports(mock_db, 9, [(missing_cand, s1)])
+    assert res["imported_count"] == 0
+    assert len(res["errors"]) == 1
