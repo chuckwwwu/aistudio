@@ -200,6 +200,10 @@ def _get_asset_metadata_response_model():
         visual_anchor_zh: str = Field(
             description="完整繁體中文外貌/材質/空間鎖定詞（純繁體中文單段，供即夢/可靈/海螺使用）"
         )
+        voice_profile: str = Field(
+            default="",
+            description="角色或發聲家電的英文聲音與語氣描述（如 'hoarse, exhausted gravelly voice' 或 'cheerful synthetic female voice'；固定場景請留空字串）",
+        )
 
     return AssetMetadataResponse
 
@@ -227,6 +231,7 @@ STORYBOARD_SYSTEM_PROMPT = """
    - **明確動線與軸線/視線一致**：當劇本有移動或轉向時，寫明「起點 → 畫面方向/路徑（如由左向右、朝右側門口）→ 停點」；同一連續場次（相同 `scene_id`）內維持角色與主要物件的相對左右方位連貫，切單人特寫或正反打時維持視線朝向連戲（如左方角色看向畫面右方、右方角色看向畫面左方），避免跨鏡左右翻轉或眼神看錯邊（越軸）。
    - **情緒轉具體微表情**：避免只寫抽象情緒副詞（如 `in disbelief`、`in confusion`、`bewildered`、`無奈`、`錯愕`），改以 **1 個具體可拍的臉部或肢體微動作** 呈現（如皺眉瞇眼、眼神下移、嘴角微張、垂肩嘆氣、僵住停步）。
    - **精簡節制（相容長鏡打包）**：每段維持單一順暢路徑，避免塞入多重複合移動；靜態對話或反應鏡只寫眼神、微表情與小幅手勢，**不可硬加多餘走位**；長鏡打包模式下每個時間段限精簡的「1 個主動作＋1 個關鍵微表情」，避免 2~4 秒節拍過載。
+   - **中文對白語速上限**：中文口語正常語速為每秒 3.5~4.5 字（含換氣停頓），撰寫 `dialogue` 時每段對白字數嚴格控制在 **每秒約 4 字以內**（例如 4 秒不超過 16 字），避免語速過快或截斷尾音。
 
 【道具擬人禁忌與文字一致性】
 - **非生物道具嚴禁擬人五官**：凡 `asset_type == 'prop'` 的家電／物件，**嚴禁出現眼睛（eyes）、眉毛、嘴巴（mouth）、微笑／皺眉／瞪眼（smile / frown / glaring / squinting）或擬人肢體動作**。道具的情緒與反應僅能透過 **LED 燈色／閃爍頻率、機身震動、蒸汽、門縫開合、指示燈與音效** 表現。
@@ -382,6 +387,28 @@ def get_recommended_refs(shot: dict, char_map: dict[int, dict]) -> list[dict]:
     return refs
 
 
+def _count_spoken_chars(text: str) -> int:
+    """估算中文口語台詞字數（中文字數＋英數詞數，排除標點與空白）。"""
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text or ""))
+    latin = len(re.findall(r"[A-Za-z0-9]+", text or ""))
+    return cjk + latin
+
+
+def _format_voice_clause(asset: dict | None) -> str:
+    """將資產的英文 voice_profile 轉成可接在 'says in Mandarin' 後的語句片段。"""
+    if not asset:
+        return ""
+    vp = (asset.get("voice_profile") or "").strip().rstrip(".,;")
+    if not vp:
+        return ""
+    low = vp.lower()
+    if low.startswith("with "):
+        return f" {vp}"
+    if low.startswith(("a ", "an ")):
+        return f" with {vp}"
+    return f" with a {vp}"
+
+
 def detect_shot_warnings(shot: dict, char_map: dict[int, dict], include_dialogue: bool) -> list[str]:
     """偵測容易讓影片模型跑偏的風險（文字道具、遠景/無臉開口台詞、缺場景綁定）。"""
     warnings: list[str] = []
@@ -417,6 +444,27 @@ def detect_shot_warnings(shot: dict, char_map: dict[int, dict], include_dialogue
                 warnings.append("ℹ️ 本鏡為時間軸打包長鏡（含多段對白）：建議使用支援多鏡頭/時間軸的模型（如 Omni 1.2 Flash、Veo 3.1、即夢）生成，或改用後製配音以避免錯嘴。")
             else:
                 warnings.append("⚠️ 本鏡包含多人來回對白或「／」分隔，容易造成人物錯嘴或動作跳接，建議拆成兩鏡（一鏡一人發話）。")
+
+        beats = parse_dialogue_beats(dlg)
+        overloaded: list[str] = []
+        has_timed_beat = False
+        for b in beats:
+            tc_rng = parse_timecode_range(b["timecode"]) if b["timecode"] else None
+            if tc_rng is not None:
+                has_timed_beat = True
+                b_dur = tc_rng[1] - tc_rng[0]
+                cnt = _count_spoken_chars(b["text"])
+                if b_dur > 0 and cnt >= 6 and (cnt / b_dur) > 4.5:
+                    overloaded.append(f"[{b['timecode']}s] {cnt}字/{b_dur:.1f}s≈{cnt / b_dur:.1f}字/秒")
+        if not has_timed_beat and beats:
+            shot_dur = max(float(shot.get("duration_sec") or 5.0), 0.5)
+            total_cnt = sum(_count_spoken_chars(b["text"]) for b in beats)
+            if total_cnt >= 6 and (total_cnt / shot_dur) > 4.5:
+                overloaded.append(f"全鏡 {total_cnt}字/{shot_dur:.1f}s≈{total_cnt / shot_dur:.1f}字/秒")
+        if overloaded:
+            warnings.append(
+                f"⚠️ 語速超載警示（{'；'.join(overloaded)}，正常建議 3.5–4.5 字/秒）：台詞過密容易唸太快或截斷尾音，建議精簡台詞或延長秒數。"
+            )
 
     if include_dialogue and dlg:
         cam = (shot.get("camera_movement") or "").lower()
@@ -611,18 +659,19 @@ def _build_dialogue_items(
             asset = fallback_asset
 
         is_nonhuman = bool(asset and (asset.get("asset_type") or "character") != "character")
+        voice_clause = _format_voice_clause(asset)
         txt = beat["text"]
 
         if lang == "en":
             if is_nonhuman and has_human_on_screen:
                 body = (
-                    f'off-screen voice ({_resolve_en_alias(asset)}) says in Mandarin '
+                    f'off-screen voice ({_resolve_en_alias(asset)}) says in Mandarin{voice_clause} '
                     f'while the human character keeps mouth closed: "{txt}"'
                 )
             elif offscreen_dialogue or is_nonhuman:
-                body = f'off-screen voice says in Mandarin: "{txt}"'
+                body = f'off-screen voice says in Mandarin{voice_clause}: "{txt}"'
             elif asset:
-                body = f'{_resolve_en_alias(asset)} says in Mandarin: "{txt}"'
+                body = f'{_resolve_en_alias(asset)} says in Mandarin{voice_clause}: "{txt}"'
             else:
                 body = f'speaking in Mandarin: "{txt}"'
         else:
@@ -693,14 +742,17 @@ def _format_dialogue_for_prompt(
         actors = [char_map[cid] for cid in shot.get("character_ids", []) if cid in char_map]
         has_human_on_screen = any((a.get("asset_type") or "character") == "character" for a in actors)
         nonhuman_speaking = _is_nonhuman_speaker(shot, char_map, [])
+        sp_id = shot.get("speaker_id")
+        sp_asset = char_map[sp_id] if (sp_id is not None and sp_id in char_map) else None
+        voice_clause = _format_voice_clause(sp_asset)
         if nonhuman_speaking and has_human_on_screen:
             return (
                 "The human character keeps their mouth closed silently while an off-screen voice "
-                f'speaks in Mandarin: "{txt}"'
+                f'speaks in Mandarin{voice_clause}: "{txt}"'
             )
         if offscreen_dialogue or nonhuman_speaking:
-            return f'Off-screen voice in Mandarin: "{txt}"'
-        return f'Speaking in Mandarin: "{txt}"'
+            return f'Off-screen voice in Mandarin{voice_clause}: "{txt}"'
+        return f'Speaking in Mandarin{voice_clause}: "{txt}"'
 
     items = _build_dialogue_items(dialogue, shot, char_map, offscreen_dialogue, "en")
     return _format_dialogue_items(items, "en")
@@ -843,6 +895,7 @@ def optimize_asset_metadata(
 2. `short_anchor`：15~30 個字的精簡英文辨識特徵（附圖時點名用），嚴禁包含畫風詞（如 Pixar/3D/CGI style，畫風由全域設定負責）與鏡頭景別/機位詞（如 medium shot / low angle，運鏡由單鏡負責）。
 3. `visual_anchor`：完整英文鎖定詞（純英文單段）。
 4. `visual_anchor_zh`：完整繁體中文鎖定詞（純台灣繁體中文單段）。
+5. `voice_profile`：角色或發聲家電的英文聲音與語氣描述（如 "hoarse, exhausted gravelly male voice" 或 "cheerful synthetic female voice"）；若為固定場景 (`location`) 請留空字串。
 """
     resp = client.models.generate_content(
         model=model_name,
@@ -859,6 +912,10 @@ def optimize_asset_metadata(
         cleaned = _strip_style_boilerplate(data.get(field) or "")
         if cleaned:
             data[field] = cleaned
+    if asset_type == "location":
+        data["voice_profile"] = ""
+    else:
+        data["voice_profile"] = (data.get("voice_profile") or "").strip()
     return data
 
 
@@ -895,6 +952,16 @@ def build_platform_prompt(
     offscreen_dialogue: bool = False,
 ) -> str:
     eff_lang = lang if lang in ("en", "zh") else default_prompt_lang(source_ai)
+    shot_dmode = (shot.get("dialogue_mode") or "global").strip()
+    if shot_dmode == "mute":
+        include_dialogue = False
+        offscreen_dialogue = False
+    elif shot_dmode == "on_screen":
+        include_dialogue = True
+        offscreen_dialogue = False
+    elif shot_dmode == "off_screen":
+        include_dialogue = True
+        offscreen_dialogue = True
     style = (style_prompt or "").strip()
     loc_asset, actors = _split_assets_for_shot(shot, char_map)
 

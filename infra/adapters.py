@@ -292,6 +292,7 @@ class RealDB:
         asset_type: str = "character",
         en_alias: str = "",
         short_anchor: str = "",
+        voice_profile: str = "",
         project_id: int | None = None,
     ) -> int:
         return self._mod.add_character(
@@ -301,6 +302,7 @@ class RealDB:
             asset_type=asset_type,
             en_alias=en_alias,
             short_anchor=short_anchor,
+            voice_profile=voice_profile,
             project_id=project_id,
         )
 

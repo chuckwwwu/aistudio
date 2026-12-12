@@ -303,3 +303,103 @@ def test_generate_script_aligned_srt_packed_dialogue_and_trim_start(tmp_path):
     assert "……三小？" in srt
     # Beat 2 [5-7s] minus trim_start=1.0 -> starts around 00:00:04,050
     assert "00:00:04,050 -->" in srt
+
+
+def test_voice_profile_injection_and_dialogue_mode_override():
+    char_map = _sample_char_map()
+    char_map[2]["voice_profile"] = "hoarse, exhausted gravelly voice"
+    char_map[3]["voice_profile"] = "cheerful synthetic female voice"
+
+    # Single-beat prompt with voice_profile
+    single_shot = {
+        "location_id": 1,
+        "character_ids": [2],
+        "speaker_id": 2,
+        "action_prompt": "tired male office worker sighs",
+        "dialogue": "終於下班了。",
+        "dialogue_mode": "global",
+        "duration_sec": 5.0,
+    }
+    p_single = ai_engine.build_platform_prompt(
+        style_prompt="Anime",
+        shot=single_shot,
+        char_map=char_map,
+        source_ai="Google Flow",
+        include_dialogue=True,
+    )
+    assert "Speaking in Mandarin with a hoarse, exhausted gravelly voice" in p_single
+
+    # Multi-beat packed prompt with human & nonhuman voice_profiles
+    packed_shot = {
+        "location_id": 1,
+        "character_ids": [2, 3],
+        "action_prompt": "[0-3s] tired male office worker looks down; [3-6s] matte black robotic vacuum pulses.",
+        "dialogue": "[0-3s] 阿傑：早安／[3-6s] 小圓：電力不足",
+        "duration_sec": 6.0,
+    }
+    p_packed = ai_engine.build_platform_prompt(
+        style_prompt="Anime",
+        shot=packed_shot,
+        char_map=char_map,
+        source_ai="Google Flow",
+        include_dialogue=True,
+    )
+    assert "says in Mandarin with a hoarse, exhausted gravelly voice" in p_packed
+    assert "says in Mandarin with a cheerful synthetic female voice" in p_packed
+
+    # Per-shot dialogue_mode override: off_screen & mute
+    offscreen_shot = dict(single_shot, dialogue_mode="off_screen")
+    p_off = ai_engine.build_platform_prompt(
+        style_prompt="Anime",
+        shot=offscreen_shot,
+        char_map=char_map,
+        source_ai="Google Flow",
+        include_dialogue=True,
+        offscreen_dialogue=False,
+    )
+    assert "Off-screen voice in Mandarin with a hoarse, exhausted gravelly voice" in p_off
+
+    mute_shot = dict(single_shot, dialogue_mode="mute")
+    p_mute = ai_engine.build_platform_prompt(
+        style_prompt="Anime",
+        shot=mute_shot,
+        char_map=char_map,
+        source_ai="Google Flow",
+        include_dialogue=True,
+    )
+    assert "終於下班了" not in p_mute
+
+
+def test_speech_rate_overload_warning_and_system_prompt():
+    char_map = _sample_char_map()
+    assert "3.5~4.5 字" in ai_engine.STORYBOARD_SYSTEM_PROMPT
+
+    fast_packed = {
+        "location_id": 1,
+        "character_ids": [2],
+        "action_prompt": "[0-4s] tired male office worker speaks fast",
+        "dialogue": "[0-4s] 阿傑：我今天真的超級無敵累而且明天還要早起開會簡報都還沒做完怎麼辦啊",
+        "duration_sec": 4.0,
+    }
+    w_fast = ai_engine.detect_shot_warnings(fast_packed, char_map, include_dialogue=True)
+    assert any("語速超載警示" in w for w in w_fast)
+
+    normal_packed = {
+        "location_id": 1,
+        "character_ids": [2],
+        "action_prompt": "[0-4s] tired male office worker sighs",
+        "dialogue": "[0-4s] 阿傑：小圓！我回來了。",
+        "duration_sec": 4.0,
+    }
+    w_norm = ai_engine.detect_shot_warnings(normal_packed, char_map, include_dialogue=True)
+    assert not any("語速超載警示" in w for w in w_norm)
+
+    fast_plain = {
+        "location_id": 1,
+        "character_ids": [2],
+        "action_prompt": "tired male office worker speaks fast",
+        "dialogue": "我今天真的超級無敵累而且明天還要早起開會簡報都還沒做完",
+        "duration_sec": 4.0,
+    }
+    w_plain = ai_engine.detect_shot_warnings(fast_plain, char_map, include_dialogue=True)
+    assert any("語速超載警示" in w for w in w_plain)

@@ -101,3 +101,29 @@ def build_duration_hints(dur_sec: float) -> dict[str, Any]:
         "jimeng_hint": jimeng_hint,
         "caption": caption,
     }
+
+
+SHOT_DIALOGUE_MODES = ("global", "on_screen", "off_screen", "mute")
+
+
+def resolve_shot_dialogue_mode(
+    shot_dialogue_mode: str | None,
+    global_dlg_mode: str,
+    source_ai: str = "Google Flow",
+) -> tuple[bool, bool]:
+    """依單鏡覆蓋設定與專案全域對白模式，回傳 (include_dialogue, offscreen_dialogue)。"""
+    mode = (shot_dialogue_mode or "global").strip()
+    if mode == "on_screen":
+        return True, False
+    if mode == "off_screen":
+        return True, True
+    if mode == "mute":
+        return False, False
+
+    if (global_dlg_mode or "").startswith("智慧"):
+        return (source_ai == "Google Flow"), False
+    if global_dlg_mode == "全部鏡頭附帶":
+        return True, False
+    if global_dlg_mode == "全部改畫外音 (off-screen)":
+        return True, True
+    return False, False

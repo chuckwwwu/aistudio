@@ -39,6 +39,7 @@ from core.storyboard_params import (
     compute_partial_scene_shot_default,
     compute_recommended_shots_for_preset,
     resolve_asset_selection,
+    resolve_shot_dialogue_mode,
 )
 from core.subtitle_params import (
     build_dialogue_hints,
@@ -187,18 +188,11 @@ def render_shot_card(
     loc_name = char_map[loc_id]["name"] if (loc_id is not None and loc_id in char_map) else "未綁定場景"
     char_names = ", ".join(char_map[cid]["name"] for cid in shot["character_ids"] if cid in char_map) or "無固定角色"
 
-    if dlg_mode.startswith("智慧"):
-        shot_include_dlg = (src_tag == "Google Flow")
-        offscreen_dlg = False
-    elif dlg_mode == "全部鏡頭附帶":
-        shot_include_dlg = True
-        offscreen_dlg = False
-    elif dlg_mode == "全部改畫外音 (off-screen)":
-        shot_include_dlg = True
-        offscreen_dlg = True
-    else:
-        shot_include_dlg = False
-        offscreen_dlg = False
+    shot_include_dlg, offscreen_dlg = resolve_shot_dialogue_mode(
+        shot.get("dialogue_mode"),
+        dlg_mode,
+        src_tag,
+    )
 
     force_lang = None
     if lang_mode == "強制英文":
@@ -387,6 +381,23 @@ def render_shot_card(
                 sp_idx = sp_sel_opts.index(cur_sp_str) if cur_sp_str in sp_sel_opts else 0
                 new_sp_str = st.selectbox("本鏡發話者 (speaker_id)", sp_sel_opts, index=sp_idx, key=f"esp_{shot_id}")
 
+                dmode_labels = {
+                    "global": "沿用全域設定",
+                    "on_screen": "畫內開口對嘴 (on-screen)",
+                    "off_screen": "畫外音 (off-screen)",
+                    "mute": "靜音／不附台詞 (mute)",
+                }
+                dmode_keys = list(dmode_labels.keys())
+                cur_dmode = (shot.get("dialogue_mode") or "global").strip()
+                dmode_idx = dmode_keys.index(cur_dmode) if cur_dmode in dmode_keys else 0
+                new_dmode = st.selectbox(
+                    "單鏡台詞模式 (dialogue_mode)",
+                    dmode_keys,
+                    index=dmode_idx,
+                    format_func=lambda k: dmode_labels[k],
+                    key=f"edmode_{shot_id}",
+                )
+
                 new_scene_id = st.text_input("場次編號", value=scene_tag, key=f"scid_{shot_id}")
                 new_dur = st.number_input("預估秒數", min_value=1.0, max_value=30.0, value=dur_tag, step=0.5, key=f"dur_{shot_id}")
                 new_scene_set = st.text_area("Scene (英文場景氛圍)", value=shot.get("scene_setting") or "", height=68, key=f"sset_{shot_id}")
@@ -404,6 +415,7 @@ def render_shot_card(
                         location_id=parsed_loc,
                         character_ids=parsed_chars,
                         speaker_id=parsed_sp,
+                        dialogue_mode=new_dmode,
                         scene_id=new_scene_id.strip(),
                         duration_sec=new_dur,
                         scene_setting=new_scene_set,
@@ -764,7 +776,8 @@ def render_page(
             st.session_state["draft_short_anchor"] = pending_add.get("short_anchor", "")
             st.session_state["draft_anchor"] = pending_add.get("visual_anchor", "")
             st.session_state["draft_anchor_zh"] = pending_add.get("visual_anchor_zh", "")
-        for dk in ("draft_en_alias", "draft_short_anchor", "draft_anchor", "draft_anchor_zh"):
+            st.session_state["draft_voice_profile"] = pending_add.get("voice_profile", "")
+        for dk in ("draft_en_alias", "draft_short_anchor", "draft_anchor", "draft_anchor_zh", "draft_voice_profile"):
             st.session_state.setdefault(dk, "")
 
         with st.expander("➕ 新增角色、道具或固定場景", expanded=not bool(characters)):
@@ -825,6 +838,10 @@ def render_page(
                 key="draft_anchor_zh",
                 height=70,
             )
+            voice_profile_input = st.text_input(
+                "聲音與語氣描述（voice_profile，英文選填，如 hoarse, exhausted gravelly voice；固定場景可留空）",
+                key="draft_voice_profile",
+            )
             uploaded_refs = st.file_uploader(
                 "上傳標準參考圖（建議 1~3 張：四視圖、場景全景或商品圖）",
                 type=["png", "jpg", "jpeg", "webp"],
@@ -843,6 +860,7 @@ def render_page(
                         asset_type=new_asset_type,
                         en_alias=en_alias,
                         short_anchor=short_anchor,
+                        voice_profile=voice_profile_input,
                         project_id=target_pid,
                     )
                     saved_paths = []
@@ -858,6 +876,7 @@ def render_page(
                         "short_anchor": "",
                         "visual_anchor": "",
                         "visual_anchor_zh": "",
+                        "voice_profile": "",
                     }
                     st.session_state["_tab1_notice"] = f"資產「{c_name}」建立完成！"
                     st.rerun()
@@ -924,6 +943,8 @@ def render_page(
                         st.caption(f"英文代稱：`{c['en_alias']}`")
                     if (c.get("short_anchor") or "").strip():
                         st.caption(f"精簡特徵：{c['short_anchor']}")
+                    if (c.get("voice_profile") or "").strip():
+                        st.caption(f"🎙️ 聲線：`{c['voice_profile']}`")
                     st.caption("完整英文鎖定詞：")
                     st.code(c["visual_anchor"], language=None)
                     if (c.get("visual_anchor_zh") or "").strip():
@@ -947,6 +968,7 @@ def render_page(
                         e_short = st.text_area("精簡特徵 (short_anchor)", value=c.get("short_anchor") or "", height=68, key=f"eshort_{c['id']}_{ever}")
                         e_anchor = st.text_area("完整英文鎖定詞", value=c["visual_anchor"], height=90, key=f"eanc_{c['id']}_{ever}")
                         e_anchor_zh = st.text_area("中文鎖定描述", value=c.get("visual_anchor_zh") or "", height=75, key=f"eanczh_{c['id']}_{ever}")
+                        e_voice = st.text_input("聲音與語氣 (voice_profile, 英文)", value=c.get("voice_profile") or "", key=f"evoice_{c['id']}_{ever}")
                         e_refs = st.file_uploader(
                             "替換參考圖（留空則保留原圖）",
                             type=["png", "jpg", "jpeg", "webp"],
@@ -971,6 +993,7 @@ def render_page(
                                     short_anchor=e_short.strip() or meta["short_anchor"],
                                     visual_anchor=e_anchor.strip() or meta["visual_anchor"],
                                     visual_anchor_zh=e_anchor_zh.strip() or meta["visual_anchor_zh"],
+                                    voice_profile=e_voice.strip() or meta.get("voice_profile", ""),
                                 )
                                 st.session_state[f"c_edit_ver_{c['id']}"] = ever + 1
                                 st.rerun()
@@ -985,6 +1008,7 @@ def render_page(
                                 "short_anchor": e_short,
                                 "visual_anchor": e_anchor,
                                 "visual_anchor_zh": e_anchor_zh,
+                                "voice_profile": e_voice,
                             }
                             if e_refs:
                                 char_folder = db.get_asset_dir(c["id"], c.get("project_id"))

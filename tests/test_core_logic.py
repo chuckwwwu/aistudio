@@ -12,6 +12,7 @@ from core.storyboard_params import (
     compute_partial_scene_shot_default,
     compute_recommended_shots_for_preset,
     resolve_asset_selection,
+    resolve_shot_dialogue_mode,
 )
 from core.subtitle_params import (
     build_dialogue_hints,
@@ -53,6 +54,7 @@ class FakeDB:
         asset_type: str = "character",
         en_alias: str = "",
         short_anchor: str = "",
+        voice_profile: str = "",
         project_id: int | None = None,
     ) -> int:
         cid = self._next_id()
@@ -64,6 +66,7 @@ class FakeDB:
             "asset_type": asset_type,
             "en_alias": en_alias,
             "short_anchor": short_anchor,
+            "voice_profile": voice_profile,
             "project_id": project_id,
             "ref_images": [],
         }
@@ -376,3 +379,15 @@ def test_resolve_shot_subtitle_entries_packed_and_trim_start():
     edge_entries = resolve_shot_subtitle_entries(edge_seg, whisper_segs=[(0.0, 0.06)])
     assert [e[2] for e in edge_entries] == ["很短", "接續"]
     assert edge_entries[0][1] <= edge_entries[1][0]
+
+
+def test_resolve_shot_dialogue_mode():
+    assert resolve_shot_dialogue_mode("on_screen", "全部靜音", "Runway") == (True, False)
+    assert resolve_shot_dialogue_mode("off_screen", "全部鏡頭附帶", "Google Flow") == (True, True)
+    assert resolve_shot_dialogue_mode("mute", "全部鏡頭附帶", "Google Flow") == (False, False)
+
+    assert resolve_shot_dialogue_mode("global", "智慧模式 (僅 Flow 附帶)", "Google Flow") == (True, False)
+    assert resolve_shot_dialogue_mode("global", "智慧模式 (僅 Flow 附帶)", "Runway") == (False, False)
+    assert resolve_shot_dialogue_mode(None, "全部鏡頭附帶", "Runway") == (True, False)
+    assert resolve_shot_dialogue_mode("global", "全部改畫外音 (off-screen)", "Google Flow") == (True, True)
+    assert resolve_shot_dialogue_mode("global", "全部隱藏台詞", "Google Flow") == (False, False)

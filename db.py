@@ -18,6 +18,7 @@ _MIGRATIONS = {
         ("asset_type", "TEXT DEFAULT 'character'"),
         ("en_alias", "TEXT DEFAULT ''"),
         ("short_anchor", "TEXT DEFAULT ''"),
+        ("voice_profile", "TEXT DEFAULT ''"),
         ("project_id", "INTEGER DEFAULT NULL"),
     ],
     "projects": [
@@ -46,6 +47,7 @@ _MIGRATIONS = {
         ("voice_mode", "TEXT DEFAULT 'replace'"),
         ("start_frame_prompt", "TEXT DEFAULT ''"),
         ("speaker_id", "INTEGER DEFAULT NULL"),
+        ("dialogue_mode", "TEXT DEFAULT 'global'"),
     ],
 }
 
@@ -56,6 +58,7 @@ _CHARACTER_ALLOWED_COLS = {
     "asset_type",
     "en_alias",
     "short_anchor",
+    "voice_profile",
     "ref_images",
     "project_id",
 }
@@ -99,6 +102,7 @@ _SHOT_ALLOWED_COLS = {
     "voice_mode",
     "start_frame_prompt",
     "speaker_id",
+    "dialogue_mode",
 }
 
 
@@ -248,6 +252,7 @@ def init_db():
                 asset_type TEXT DEFAULT 'character',
                 en_alias TEXT DEFAULT '',
                 short_anchor TEXT DEFAULT '',
+                voice_profile TEXT DEFAULT '',
                 ref_images TEXT DEFAULT '[]',
                 project_id INTEGER DEFAULT NULL
             );
@@ -291,7 +296,8 @@ def init_db():
                 voice_path TEXT DEFAULT '',
                 voice_mode TEXT DEFAULT 'replace',
                 start_frame_prompt TEXT DEFAULT '',
-                speaker_id INTEGER DEFAULT NULL
+                speaker_id INTEGER DEFAULT NULL,
+                dialogue_mode TEXT DEFAULT 'global'
             );
         """)
 
@@ -316,13 +322,14 @@ def add_character(
     asset_type: str = "character",
     en_alias: str = "",
     short_anchor: str = "",
+    voice_profile: str = "",
     project_id: int | None = None,
 ) -> int:
     with get_conn() as conn:
         cur = conn.execute(
             """INSERT INTO characters
-               (name, visual_anchor, visual_anchor_zh, asset_type, en_alias, short_anchor, project_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+               (name, visual_anchor, visual_anchor_zh, asset_type, en_alias, short_anchor, voice_profile, project_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 name.strip(),
                 visual_anchor.strip(),
@@ -330,6 +337,7 @@ def add_character(
                 (asset_type or "character").strip(),
                 en_alias.strip(),
                 short_anchor.strip(),
+                voice_profile.strip(),
                 int(project_id) if project_id is not None else None,
             ),
         )
@@ -416,8 +424,8 @@ def copy_characters_to_project(
 
             cur = conn.execute(
                 """INSERT INTO characters
-                   (name, visual_anchor, visual_anchor_zh, asset_type, en_alias, short_anchor, project_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (name, visual_anchor, visual_anchor_zh, asset_type, en_alias, short_anchor, voice_profile, project_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     name,
                     sr["visual_anchor"],
@@ -425,6 +433,7 @@ def copy_characters_to_project(
                     sr["asset_type"] or "character",
                     sr["en_alias"] or "",
                     sr["short_anchor"] or "",
+                    (sr["voice_profile"] or "") if "voice_profile" in sr.keys() else "",
                     target_pid,
                 ),
             )
@@ -580,8 +589,8 @@ def replace_project_shots(proj_id: int, shots: list[dict]):
                    (project_id, order_index, character_ids, scene_setting,
                     action_prompt, action_prompt_zh, camera_movement, dialogue,
                     scene_id, duration_sec, source_ai, location_id, voice_path, voice_mode,
-                    start_frame_prompt, speaker_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    start_frame_prompt, speaker_id, dialogue_mode)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     proj_id,
                     idx,
@@ -599,6 +608,7 @@ def replace_project_shots(proj_id: int, shots: list[dict]):
                     s.get("voice_mode", "replace"),
                     s.get("start_frame_prompt", ""),
                     s.get("speaker_id"),
+                    s.get("dialogue_mode", "global") or "global",
                 ),
             )
 
@@ -639,8 +649,8 @@ def replace_scene_shots(proj_id: int, scene_id: str, new_shots: list[dict]):
                    (project_id, order_index, character_ids, scene_setting,
                     action_prompt, action_prompt_zh, camera_movement, dialogue,
                     scene_id, duration_sec, source_ai, location_id, voice_path, voice_mode,
-                    start_frame_prompt, speaker_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    start_frame_prompt, speaker_id, dialogue_mode)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     proj_id,
                     insert_pos + offset,
@@ -658,6 +668,7 @@ def replace_scene_shots(proj_id: int, scene_id: str, new_shots: list[dict]):
                     s.get("voice_mode", "replace"),
                     s.get("start_frame_prompt", ""),
                     s.get("speaker_id"),
+                    s.get("dialogue_mode", "global") or "global",
                 ),
             )
         _renumber_shots(conn, proj_id)
@@ -687,8 +698,8 @@ def add_single_shot(proj_id: int, order_index: int | None = None, **kwargs) -> i
                (project_id, order_index, character_ids, scene_setting,
                 action_prompt, action_prompt_zh, camera_movement, dialogue,
                 source_ai, crop_zoom, keyframe_path, scene_id, duration_sec,
-                location_id, voice_path, voice_mode, start_frame_prompt, speaker_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                location_id, voice_path, voice_mode, start_frame_prompt, speaker_id, dialogue_mode)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 proj_id,
                 target_idx,
@@ -708,6 +719,7 @@ def add_single_shot(proj_id: int, order_index: int | None = None, **kwargs) -> i
                 kwargs.get("voice_mode", "replace"),
                 kwargs.get("start_frame_prompt", ""),
                 kwargs.get("speaker_id"),
+                kwargs.get("dialogue_mode", "global") or "global",
             ),
         )
         _renumber_shots(conn, proj_id)

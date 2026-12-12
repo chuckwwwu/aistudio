@@ -170,6 +170,7 @@ class DBProtocol(Protocol):
         asset_type: str = "character",
         en_alias: str = "",
         short_anchor: str = "",
+        voice_profile: str = "",
         project_id: int | None = None,
     ) -> int: ...
 
