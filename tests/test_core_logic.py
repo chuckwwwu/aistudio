@@ -17,6 +17,9 @@ from core.subtitle_params import (
     build_dialogue_hints,
     collect_used_character_names,
     default_subtitle_layout,
+    parse_dialogue_beats,
+    parse_timecode_range,
+    resolve_shot_subtitle_entries,
     should_burn_subtitles,
 )
 
@@ -298,3 +301,78 @@ def test_match_batch_video_files():
     )
     assert [(m[0], m[1]) for m in matched] == [(1, "p1"), (2, "p2")]
     assert unmatched == ["render_1080p.mp4"]
+
+
+def test_parse_dialogue_beats_and_timecode_range():
+    packed = "[0-4s] 阿傑：小圓！掃地！我明天要開會——／[5-7s] 阿傑：……三小？"
+    beats = parse_dialogue_beats(packed)
+    assert beats == [
+        {"timecode": "0-4", "speaker": "阿傑", "text": "小圓！掃地！我明天要開會——"},
+        {"timecode": "5-7", "speaker": "阿傑", "text": "……三小？"},
+    ]
+
+    assert parse_dialogue_beats("") == []
+    assert parse_dialogue_beats("／阿傑：終於下班了。／") == [
+        {"timecode": "", "speaker": "阿傑", "text": "終於下班了。"},
+    ]
+    assert parse_timecode_range("0-4") == (0.0, 4.0)
+    assert parse_timecode_range("[4.5~7.5s]") == (4.5, 7.5)
+    assert parse_timecode_range("7-4") is None
+    assert parse_timecode_range("invalid") is None
+
+
+def test_resolve_shot_subtitle_entries_packed_and_trim_start():
+    seg = {
+        "start": 10.0,
+        "end": 17.0,
+        "trim_start": 0.0,
+        "dialogue": "[0-4s] 阿傑：小圓！掃地！我明天要開會——／[5-7s] 阿傑：……三小？",
+    }
+    entries = resolve_shot_subtitle_entries(seg)
+    assert len(entries) == 2
+    assert entries[0][2] == "小圓！掃地！我明天要開會——"
+    assert entries[1][2] == "……三小？"
+    for s, e, txt in entries:
+        assert "[0-4s]" not in txt and "阿傑：" not in txt and "／" not in txt
+        assert 10.0 <= s < e <= 17.0
+
+    # With trim_start=1.5, first beat [0-4s] shifts to [0-2.5s] and second [5-7s] shifts to [3.5-5.5s]
+    seg_trimmed = {
+        "start": 10.0,
+        "end": 15.5,
+        "trim_start": 1.5,
+        "dialogue": "[0-4s] 阿傑：早安／[5-7s] 小圓：電力不足",
+    }
+    trimmed_entries = resolve_shot_subtitle_entries(seg_trimmed)
+    assert len(trimmed_entries) == 2
+    assert 10.0 <= trimmed_entries[0][0] < trimmed_entries[0][1] <= 12.6
+    assert 13.4 <= trimmed_entries[1][0] < trimmed_entries[1][1] <= 15.5
+
+    # Whisper refinement within beat window
+    whisper = [(10.3, 12.2), (13.6, 15.1)]
+    refined = resolve_shot_subtitle_entries(seg_trimmed, whisper_segs=whisper)
+    assert refined[0] == (10.3, 12.2, "早安")
+    assert refined[1] == (13.6, 15.1, "電力不足")
+
+    # Single beat without timecode & multi-beat without timecode
+    single = resolve_shot_subtitle_entries({"start": 0.0, "end": 4.0, "dialogue": "終於下班了。"})
+    assert len(single) == 1 and single[0][2] == "終於下班了。"
+
+    untimecoded = resolve_shot_subtitle_entries(
+        {"start": 0.0, "end": 6.0, "dialogue": "阿傑：你好嗎／小圓：很好謝謝"}
+    )
+    assert len(untimecoded) == 2
+    assert untimecoded[0][2] == "你好嗎"
+    assert untimecoded[1][2] == "很好謝謝"
+    assert untimecoded[0][1] <= untimecoded[1][0]
+
+    # Edge cases: beat trimmed away, beat past shot end, very short beat, overlapping beats, short whisper match
+    edge_seg = {
+        "start": 0.0,
+        "end": 3.0,
+        "trim_start": 2.0,
+        "dialogue": "[0-2s] 阿傑：被剪掉／[2.0-2.1s] 阿傑：很短／[2.1-3.5s] 小圓：接續／[6-8s] 阿傑：超時",
+    }
+    edge_entries = resolve_shot_subtitle_entries(edge_seg, whisper_segs=[(0.0, 0.06)])
+    assert [e[2] for e in edge_entries] == ["很短", "接續"]
+    assert edge_entries[0][1] <= edge_entries[1][0]

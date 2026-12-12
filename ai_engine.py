@@ -3,6 +3,8 @@ import mimetypes
 from pathlib import Path
 import re
 
+from core.subtitle_params import parse_dialogue_beats, parse_timecode_range
+
 AI_PLATFORMS = [
     "Google Flow",
     "Runway",
@@ -90,6 +92,43 @@ _TEXT_PROP_KEYWORDS = (
     "便利貼",
     "螢幕跳出",
 )
+_PROP_ANTHROPOMORPHIC_RE = re.compile(
+    r"\b(?:eyes|eyebrows?|eyelids?|mouth|lips|smile[sd]?|smiling|frown(?:s|ed|ing)?|glaring|squinting|smirk(?:s|ed|ing)?|grin(?:s|ned|ning)?|scowl(?:s|ed|ing)?|wink(?:s|ed|ing)?|pout(?:s|ed|ing)?)\b|瞇眼|瞪眼|眨眼|微笑|冷笑|皺眉|嘴角|嘟嘴",
+    re.IGNORECASE,
+)
+_START_FRAME_TEXT_PROP_RE = re.compile(
+    r"\b(?:paper|note|sticky\s+note|screen|sign|text|board|phone|smartphone|monitor|display|card|letter|label|poster|banner|receipt|clipboard)\b|紙條|便利貼|螢幕|字樣|看板|告示",
+    re.IGNORECASE,
+)
+_CAMERA_QUALITY_TAIL_RE = re.compile(
+    r"\b(?:depth of field|dof|bokeh|\d+fps|cinematic|4k|8k|film grain|anamorphic|sharp focus|crisp focus|natural lighting|lighting|color grading|hdr|\d+mm|lens)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_camera_quality_tail(cam_en: str) -> str:
+    """從 camera_movement 保留畫質／景深結尾詞，濾除重複的景別與運鏡詞。"""
+    if not cam_en:
+        return ""
+    kept = [part.strip() for part in cam_en.split(",") if part.strip() and _CAMERA_QUALITY_TAIL_RE.search(part)]
+    return ", ".join(kept)
+
+
+def _format_actor_roster_line(c: dict) -> str:
+    """格式化角色與道具名冊單行，補上精簡外型與道具擬人禁忌。"""
+    atype = c.get("asset_type", "character")
+    parts = [
+        f"ID: {c['id']}",
+        f"類型: {atype}",
+        f"名稱: {c['name']}",
+        f"英文代稱: {_resolve_en_alias(c)}",
+    ]
+    short_desc = _resolve_short_anchor(c)
+    if short_desc:
+        parts.append(f"特徵: {short_desc}")
+    if atype == "prop":
+        parts.append("禁忌: 非生物道具嚴禁眼神/嘴部/臉部表情/肢體擬人，僅能用 LED 燈色閃爍、震動、蒸汽、門縫開合與音效表現情緒")
+    return "- " + " | ".join(parts)
 
 
 @lru_cache(maxsize=1)
@@ -188,6 +227,10 @@ STORYBOARD_SYSTEM_PROMPT = """
    - **明確動線與軸線/視線一致**：當劇本有移動或轉向時，寫明「起點 → 畫面方向/路徑（如由左向右、朝右側門口）→ 停點」；同一連續場次（相同 `scene_id`）內維持角色與主要物件的相對左右方位連貫，切單人特寫或正反打時維持視線朝向連戲（如左方角色看向畫面右方、右方角色看向畫面左方），避免跨鏡左右翻轉或眼神看錯邊（越軸）。
    - **情緒轉具體微表情**：避免只寫抽象情緒副詞（如 `in disbelief`、`in confusion`、`bewildered`、`無奈`、`錯愕`），改以 **1 個具體可拍的臉部或肢體微動作** 呈現（如皺眉瞇眼、眼神下移、嘴角微張、垂肩嘆氣、僵住停步）。
    - **精簡節制（相容長鏡打包）**：每段維持單一順暢路徑，避免塞入多重複合移動；靜態對話或反應鏡只寫眼神、微表情與小幅手勢，**不可硬加多餘走位**；長鏡打包模式下每個時間段限精簡的「1 個主動作＋1 個關鍵微表情」，避免 2~4 秒節拍過載。
+
+【道具擬人禁忌與文字一致性】
+- **非生物道具嚴禁擬人五官**：凡 `asset_type == 'prop'` 的家電／物件，**嚴禁出現眼睛（eyes）、眉毛、嘴巴（mouth）、微笑／皺眉／瞪眼（smile / frown / glaring / squinting）或擬人肢體動作**。道具的情緒與反應僅能透過 **LED 燈色／閃爍頻率、機身震動、蒸汽、門縫開合、指示燈與音效** 表現。
+- **文字道具前後一致**：凡畫面中出現螢幕訊息、紙條、便利貼、看板等文字道具，必須寫明實際顯示字樣（或明確標註留白供後製）；且只要 `action_prompt` 提到文字道具，`start_frame_prompt` 就必須同步出現該道具（不可開拍後憑空長出來）。
 """
 
 
@@ -350,6 +393,20 @@ def detect_shot_warnings(shot: dict, char_map: dict[int, dict], include_dialogue
     has_text_kw = any(kw in combined for kw in _TEXT_PROP_KEYWORDS)
     if has_quoted_zh or has_text_kw:
         warnings.append("⚠️ 偵測到文字道具/螢幕字樣：建議先「生成或上傳首幀圖」鎖定文字，再用「圖生影」模式，避免動態生影出現亂碼。")
+        sf_prompt = (shot.get("start_frame_prompt") or "").strip()
+        if sf_prompt and not _START_FRAME_TEXT_PROP_RE.search(sf_prompt):
+            warnings.append("⚠️ 動作描述提到文字道具，但首幀提示詞（start_frame_prompt）未出現該道具，建議同步補上以免開拍後憑空出現。")
+
+    actors = [char_map[cid] for cid in shot.get("character_ids", []) if cid in char_map]
+    has_prop = any((a.get("asset_type") or "character") == "prop" for a in actors)
+    if has_prop:
+        prop_check_text = f"{act_en} {act_zh} {(shot.get('start_frame_prompt') or '').lower()}"
+        hits = list(dict.fromkeys(m.group(0) for m in _PROP_ANTHROPOMORPHIC_RE.finditer(prop_check_text)))
+        if hits:
+            hit_str = " / ".join(hits[:4])
+            warnings.append(
+                f"⚠️ 偵測到道具鏡含擬人五官／表情詞（{hit_str}）：非生物道具嚴禁眼神、嘴部或表情，建議改用 LED 燈色／閃爍、震動、蒸汽、門縫開合與音效表現。"
+            )
 
     dlg = (shot.get("dialogue") or "").strip()
     is_timecoded_long = (float(shot.get("duration_sec") or 5.0) >= 7.0) and bool(_TIMECODE_RE.search(combined))
@@ -405,31 +462,7 @@ def _match_asset_by_name(speaker: str, char_map: dict[int, dict]) -> dict | None
     return None
 
 
-def _parse_dialogue_beats(dialogue: str) -> list[dict]:
-    """解析多句對白，支援可選開頭時間軸 [0-4s] 與發話者前綴『阿傑：』。"""
-    raw = (dialogue or "").strip()
-    if not raw:
-        return []
-    beats: list[dict] = []
-    tc_prefix_re = re.compile(r"^\[\s*(\d+(?:\.\d+)?\s*[-~～]\s*\d+(?:\.\d+)?)\s*[s秒]\]\s*")
-    sp_prefix_re = re.compile(r"^([^\s：:]{1,12})[：:]\s*(.+)$")
-    for seg in re.split(r"[／/\n]+", raw):
-        part = seg.strip()
-        if not part:
-            continue
-        tc = ""
-        m_tc = tc_prefix_re.match(part)
-        if m_tc:
-            tc = re.sub(r"\s+", "", m_tc.group(1)).replace("~", "-").replace("～", "-")
-            part = part[m_tc.end():].strip()
-        sp = ""
-        m_sp = sp_prefix_re.match(part)
-        if m_sp:
-            sp = m_sp.group(1).strip()
-            part = m_sp.group(2).strip()
-        if part:
-            beats.append({"timecode": tc, "speaker": sp, "text": part})
-    return beats
+_parse_dialogue_beats = parse_dialogue_beats
 
 
 def _is_nonhuman_speaker(shot: dict, char_map: dict[int, dict], speakers: list[str]) -> bool:
@@ -447,6 +480,37 @@ def _is_nonhuman_speaker(shot: dict, char_map: dict[int, dict], speakers: list[s
 
 _ACTION_SEGMENT_RE = re.compile(r"\[\s*(\d+(?:\.\d+)?\s*[-~～]\s*\d+(?:\.\d+)?)\s*[s秒][^\]]*\]")
 _NONHUMAN_SPEECH_RE = re.compile(r"\b(?:beep|beeps|speak|speaks|say|says|talk|talks|voice|announce|announces)\b", re.IGNORECASE)
+
+
+def _find_best_segment_for_tc(tc: str, segs: list[dict]) -> dict | None:
+    """依時間區間最大重疊度找出最接近的動作段落（相同重疊時取中心點最接近者）。"""
+    if not tc or not segs:
+        return None
+    for s in segs:
+        if s.get("tc") == tc:
+            return s
+    item_rng = parse_timecode_range(tc)
+    if item_rng is None:
+        return None
+    i_start, i_end = item_rng
+    i_mid = (i_start + i_end) / 2.0
+
+    best_seg: dict | None = None
+    best_score: tuple[float, float] | None = None
+    for s in segs:
+        seg_rng = parse_timecode_range(s.get("tc") or "")
+        if seg_rng is None:
+            continue
+        s_start, s_end = seg_rng
+        ov = min(i_end, s_end) - max(i_start, s_start)
+        if ov <= 0:
+            continue
+        s_mid = (s_start + s_end) / 2.0
+        score = (ov, -abs(i_mid - s_mid))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_seg = s
+    return best_seg
 
 
 def _normalize_tc(tc: str) -> str:
@@ -517,8 +581,6 @@ def _build_dialogue_items(
 
     en_segs = _parse_action_segments(_clean_en_names((shot.get("action_prompt") or "").strip(), char_map))
     zh_segs = _parse_action_segments((shot.get("action_prompt_zh") or "").strip())
-    en_by_tc = {s["tc"]: s["body"] for s in en_segs}
-    zh_by_tc = {s["tc"]: s["body"] for s in zh_segs}
 
     actors = [char_map[cid] for cid in shot.get("character_ids", []) if cid in char_map]
     has_human_on_screen = any((a.get("asset_type") or "character") == "character" for a in actors)
@@ -536,8 +598,10 @@ def _build_dialogue_items(
 
         asset = _match_asset_by_name(beat["speaker"], char_map)
         if asset is None:
-            seg_en_body = en_by_tc.get(tc, "") if tc else ""
-            seg_zh_body = zh_by_tc.get(tc, "") if tc else ""
+            en_match = _find_best_segment_for_tc(tc, en_segs) if tc else None
+            zh_match = _find_best_segment_for_tc(tc, zh_segs) if tc else None
+            seg_en_body = en_match["body"] if en_match else ""
+            seg_zh_body = zh_match["body"] if zh_match else ""
             if not seg_en_body and idx < len(en_segs):
                 seg_en_body = en_segs[idx]["body"]
             if not seg_zh_body and idx < len(zh_segs):
@@ -582,21 +646,17 @@ def _format_dialogue_items(items: list[dict], lang: str) -> str:
 
 
 def _merge_dialogue_into_action(action_text: str, items: list[dict], lang: str) -> tuple[str, list[dict]]:
-    """將對白依時間碼併入對應動作段落，回傳 (合併後動作文字, 未對上的對白)。"""
+    """將對白依時間區間最大重疊度併入對應動作段落，回傳 (合併後動作文字, 未對上的對白)。"""
     segs = _parse_action_segments(action_text)
     if not segs or not items:
         return action_text, items
-
-    seg_by_tc: dict[str, dict] = {}
-    for s in segs:
-        seg_by_tc.setdefault(s["tc"], s)
 
     appends: dict[int, list[str]] = {}
     leftover: list[dict] = []
     for it in items:
         tc = it.get("tc") or ""
-        if tc and tc in seg_by_tc:
-            target_seg = seg_by_tc[tc]
+        target_seg = _find_best_segment_for_tc(tc, segs) if tc else None
+        if target_seg is not None:
             appends.setdefault(target_seg["start"], []).append(it["body"])
         else:
             leftover.append(it)
@@ -715,8 +775,7 @@ def generate_storyboard(
     ) or "（本集無指定固定場景）"
 
     actor_roster = "\n".join(
-        f"- ID: {c['id']} | 類型: {c.get('asset_type', 'character')} | 名稱: {c['name']} | 英文代稱: {_resolve_en_alias(c)}"
-        for c in actors
+        _format_actor_roster_line(c) for c in actors
     ) or "（本集無指定固定角色或道具）"
 
     user_prompt = f"""
@@ -869,13 +928,18 @@ def build_platform_prompt(
                 zh_leftover_str = _format_dialogue_for_prompt_zh(dlg, shot, char_map, offscreen_dialogue)
 
         if prompt_mode == "i2v_motion":
-            if cam_en:
+            has_timed_action = bool(_parse_action_segments(action_zh))
+            if cam_en and not has_timed_action:
                 parts.append(f"【運鏡】{cam_en}")
             if action_zh:
                 parts.append(f"【動態動作】基於首幀畫面，{action_zh}")
             if zh_leftover_str:
                 prefix = "畫外音對白" if offscreen_dialogue else "角色口語對白"
                 parts.append(f"【{prefix}】{zh_leftover_str}")
+            if cam_en and has_timed_action:
+                cam_tail = _extract_camera_quality_tail(cam_en)
+                if cam_tail:
+                    parts.append(f"【畫質與景深】{cam_tail}")
             if is_long_clip:
                 parts.append(dur_hint_zh)
             return "\n".join(parts)
@@ -924,7 +988,8 @@ def build_platform_prompt(
             en_leftover_str = _format_dialogue_for_prompt(dlg, shot, char_map, offscreen_dialogue)
 
     if prompt_mode == "i2v_motion":
-        if cam_en:
+        has_timed_action = bool(_parse_action_segments(action_en))
+        if cam_en and not has_timed_action:
             segments.append(cam_en.rstrip("."))
         if action_en:
             segments.append(f"From the starting frame, {action_en.rstrip('.')}")
@@ -932,6 +997,10 @@ def build_platform_prompt(
             segments.append(f"Subtle ambient lighting: {scene_en.rstrip('.')}")
         if en_leftover_str:
             segments.append(en_leftover_str)
+        if cam_en and has_timed_action:
+            cam_tail = _extract_camera_quality_tail(cam_en)
+            if cam_tail:
+                segments.append(cam_tail.rstrip("."))
         if is_long_clip:
             segments.append(dur_hint_en)
         return ". ".join(s for s in segments if s) + "."

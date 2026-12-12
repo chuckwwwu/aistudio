@@ -175,3 +175,131 @@ def test_build_platform_prompt_en_and_zh_modes():
         include_dialogue=True,
     )
     assert "Cinematic 2D anime style" in compat_prompt
+
+
+def test_merge_dialogue_into_action_overlap_matching():
+    char_map = _sample_char_map()
+    shot = {
+        "location_id": 1,
+        "character_ids": [2, 3],
+        "action_prompt": "[0-4s] Wide shot, tired male office worker calls out; [4-7s, Tilt down to medium shot] he freezes and looks down.",
+        "action_prompt_zh": "[0-4秒] 阿傑喊著；[4-7秒，下搖中景] 他僵住低頭看。",
+        "dialogue": "[0-4s] 阿傑：小圓！掃地！／[5-7s] 阿傑：……三小？",
+    }
+    items = ai_engine._build_dialogue_items(shot["dialogue"], shot, char_map, False, "en")
+    merged, leftover = ai_engine._merge_dialogue_into_action(shot["action_prompt"], items, "en")
+    assert leftover == []
+    assert "小圓！掃地！" in merged
+    assert "……三小？" in merged
+    assert "[4-7s, Tilt down to medium shot]" in merged
+
+
+def test_prop_anthropomorphism_and_text_sync_warnings():
+    char_map = _sample_char_map()
+
+    prop_bad = {
+        "location_id": 1,
+        "character_ids": [3],
+        "start_frame_prompt": "matte black robotic vacuum on floor",
+        "action_prompt": "matte black robotic vacuum with squinting glowing eyes and a sly frown",
+        "dialogue": "",
+    }
+    w_bad = ai_engine.detect_shot_warnings(prop_bad, char_map, include_dialogue=False)
+    assert any("擬人五官" in w for w in w_bad)
+
+    prop_ok = {
+        "location_id": 1,
+        "character_ids": [3],
+        "start_frame_prompt": "Eye-level floor shot of matte black robotic vacuum",
+        "action_prompt": "matte black robotic vacuum pulses its cyan LED ring rapidly and vibrates",
+        "dialogue": "",
+    }
+    w_ok = ai_engine.detect_shot_warnings(prop_ok, char_map, include_dialogue=False)
+    assert not any("擬人五官" in w for w in w_ok)
+
+    text_unsynced = {
+        "location_id": 1,
+        "character_ids": [2],
+        "start_frame_prompt": "tired male office worker standing in dim living room",
+        "action_prompt": "tired male office worker looks at a sticky note reading ON STRIKE",
+        "dialogue": "",
+    }
+    w_text = ai_engine.detect_shot_warnings(text_unsynced, char_map, include_dialogue=False)
+    assert any("start_frame_prompt" in w for w in w_text)
+
+
+def test_actor_roster_and_storyboard_prompt_rules():
+    char_map = _sample_char_map()
+    line = ai_engine._format_actor_roster_line(char_map[3])
+    assert "round matte black body" in line
+    assert "嚴禁眼神/嘴部" in line
+    assert "asset_type == 'prop'" in ai_engine.STORYBOARD_SYSTEM_PROMPT
+    assert "start_frame_prompt" in ai_engine.STORYBOARD_SYSTEM_PROMPT
+
+
+def test_i2v_motion_dedups_camera_when_action_has_timecodes():
+    char_map = _sample_char_map()
+    timed_shot = {
+        "location_id": 1,
+        "character_ids": [2],
+        "camera_movement": "Medium close-up, slow dolly-in, shallow depth of field, cinematic 24fps",
+        "action_prompt": "[0-4s] Medium shot, tired male office worker enters; [4-8s, Cut to close-up] he sighs.",
+        "action_prompt_zh": "[0-4秒] 阿傑走進來；[4-8秒，切特寫] 他嘆氣。",
+        "dialogue": "",
+        "duration_sec": 8.0,
+    }
+    en_out = ai_engine.build_platform_prompt(
+        style_prompt="Anime",
+        shot=timed_shot,
+        char_map=char_map,
+        source_ai="Google Flow",
+        prompt_mode="i2v_motion",
+    )
+    assert not en_out.startswith("Medium close-up, slow dolly-in")
+    assert "shallow depth of field, cinematic 24fps" in en_out
+
+    zh_out = ai_engine.build_platform_prompt(
+        style_prompt="日系動畫",
+        shot=timed_shot,
+        char_map=char_map,
+        source_ai="即夢 / Dreamina",
+        prompt_mode="i2v_motion",
+    )
+    assert "【運鏡】" not in zh_out
+    assert "【畫質與景深】shallow depth of field, cinematic 24fps" in zh_out
+
+
+def test_generate_script_aligned_srt_packed_dialogue_and_trim_start(tmp_path):
+    import json
+    import subtitle_engine
+
+    timeline_path = tmp_path / "shot_timeline.json"
+    timeline_data = {
+        "segments": [
+            {
+                "kind": "shot",
+                "shot_id": 1,
+                "order_index": 1,
+                "trim_start": 1.0,
+                "start": 0.0,
+                "end": 6.0,
+                "dialogue": "[0-4s] 阿傑：小圓！掃地！我明天要開會——／[5-7s] 阿傑：……三小？",
+            }
+        ]
+    }
+    timeline_path.write_text(json.dumps(timeline_data, ensure_ascii=False), encoding="utf-8")
+
+    srt = subtitle_engine.generate_script_aligned_srt(
+        master_video_path=tmp_path / "missing.mp4",
+        timeline_path=timeline_path,
+        use_whisper_timing=False,
+    )
+    assert "[0-4s]" not in srt
+    assert "[5-7s]" not in srt
+    assert "阿傑：" not in srt
+    assert "／" not in srt
+    assert "1\n" in srt and "2\n" in srt
+    assert "小圓！掃地！我明天要開會——" in srt
+    assert "……三小？" in srt
+    # Beat 2 [5-7s] minus trim_start=1.0 -> starts around 00:00:04,050
+    assert "00:00:04,050 -->" in srt

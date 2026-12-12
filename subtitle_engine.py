@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import re
 
+from core.subtitle_params import parse_dialogue_beats, resolve_shot_subtitle_entries
+
 _PUNCT_CHARS = set("，。！？、；：,.!?;:」』）】》")
 
 
@@ -108,7 +110,11 @@ def generate_script_aligned_srt(
     whisper_segs: list[tuple[float, float]] = []
     if use_whisper_timing and is_subtitle_engine_available() and master_video_path.exists():
         try:
-            dialogue_hints = " ".join(seg["dialogue"].strip() for seg in shot_segs)
+            dialogue_hints = " ".join(
+                b["text"]
+                for seg in shot_segs
+                for b in parse_dialogue_beats(seg.get("dialogue", ""))
+            )
             hint = _build_initial_prompt(character_names, dialogue_hints)
             model = _load_whisper_model(model_size)
             segments, _ = model.transcribe(
@@ -123,28 +129,12 @@ def generate_script_aligned_srt(
             whisper_segs = []
 
     srt_blocks: list[str] = []
-    for idx, seg in enumerate(shot_segs, start=1):
-        s_start = float(seg["start"])
-        s_end = float(seg["end"])
-        fallback_start = s_start + 0.1
-        fallback_end = max(fallback_start + 0.4, s_end - 0.1)
-
-        sub_start, sub_end = fallback_start, fallback_end
-        if whisper_segs:
-            matched = []
-            for ws, we in whisper_segs:
-                ov = min(we, s_end) - max(ws, s_start)
-                seg_len = max(we - ws, 0.01)
-                if ov >= 0.20 or (ov > 0.05 and (ov / seg_len) >= 0.4):
-                    matched.append((ws, we))
-            if matched:
-                cand_start = max(s_start, min(ws for ws, _ in matched))
-                cand_end = min(s_end, max(we for _, we in matched))
-                if cand_end - cand_start >= 0.35:
-                    sub_start, sub_end = cand_start, cand_end
-
-        text = seg["dialogue"].strip()
-        srt_blocks.append(f"{idx}\n{_fmt_srt_time(sub_start)} --> {_fmt_srt_time(sub_end)}\n{text}\n")
+    cue_idx = 1
+    for seg in shot_segs:
+        entries = resolve_shot_subtitle_entries(seg, whisper_segs or None)
+        for sub_start, sub_end, text in entries:
+            srt_blocks.append(f"{cue_idx}\n{_fmt_srt_time(sub_start)} --> {_fmt_srt_time(sub_end)}\n{text}\n")
+            cue_idx += 1
 
     return "\n".join(srt_blocks)
 

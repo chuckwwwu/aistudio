@@ -547,6 +547,7 @@ def assemble_master_video(
             "shot_id": item["shot_id"],
             "order_index": item["order_index"],
             "dialogue": item["dialogue"],
+            "trim_start": round(float(item.get("ts", 0.0)), 3),
             "start": 0.0,
             "end": round(dur, 3),
         }])
