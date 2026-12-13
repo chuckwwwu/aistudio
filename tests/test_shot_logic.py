@@ -383,3 +383,48 @@ def test_continuity_ref_preview_resolution_and_mtime_cache(tmp_path: Path):
     assert resolve_continuity_ref_image(prev_empty, kf_dir, video_engine=mock_ve_unused) is None
     assert resolve_continuity_ref_image(None, kf_dir, video_engine=mock_ve_unused) is None
     assert mock_ve_unused.extract_last_frame.call_count == 0
+
+
+def test_sync_continuity_checkbox_state_transitions_and_manual_override():
+    """Verify checkbox default syncs when prev shot gains visuals while preserving manual overrides."""
+    from core.shot_logic import sync_continuity_checkbox_state
+
+    # 1. Initial render with no prev visual -> False; then prev gains visual in same scene -> True
+    state: dict[str, object] = {}
+    key = sync_continuity_checkbox_state(state, shot_id=5, has_prev_visual=False, default_enabled=False)
+    assert key == "kf_cont_5"
+    assert state[key] is False
+
+    sync_continuity_checkbox_state(state, shot_id=5, has_prev_visual=True, default_enabled=True)
+    assert state[key] is True
+
+    # 2. User manually unchecks -> subsequent reruns (e.g. keyframe -> clip) preserve False
+    state[key] = False
+    sync_continuity_checkbox_state(state, shot_id=5, has_prev_visual=True, default_enabled=True)
+    assert state[key] is False
+
+    # 3. Different scene (has_prev_visual=True, default_enabled=False): initializes False, manual True preserved
+    diff_state: dict[str, object] = {}
+    diff_key = sync_continuity_checkbox_state(diff_state, shot_id=6, has_prev_visual=True, default_enabled=False)
+    assert diff_state[diff_key] is False
+    diff_state[diff_key] = True
+    sync_continuity_checkbox_state(diff_state, shot_id=6, has_prev_visual=True, default_enabled=False)
+    assert diff_state[diff_key] is True
+    # When prev visual disappears, disabled checkbox resets to False
+    sync_continuity_checkbox_state(diff_state, shot_id=6, has_prev_visual=False, default_enabled=False)
+    assert diff_state[diff_key] is False
+
+    # 4. Trade-off: prev visual deleted then recreated resets manual uncheck back to default True
+    sync_continuity_checkbox_state(state, shot_id=5, has_prev_visual=False, default_enabled=False)
+    assert state[key] is False
+    sync_continuity_checkbox_state(state, shot_id=5, has_prev_visual=True, default_enabled=True)
+    assert state[key] is True
+
+    # 5. Fresh mount with prev visual present -> initializes True; legacy state without default_sig_key syncs
+    fresh_state: dict[str, object] = {}
+    fresh_key = sync_continuity_checkbox_state(fresh_state, shot_id=7, has_prev_visual=True, default_enabled=True)
+    assert fresh_state[fresh_key] is True
+
+    legacy_state: dict[str, object] = {"kf_cont_8": False}
+    legacy_key = sync_continuity_checkbox_state(legacy_state, shot_id=8, has_prev_visual=True, default_enabled=True)
+    assert legacy_state[legacy_key] is True

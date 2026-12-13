@@ -36,6 +36,7 @@ from core.shot_logic import (
     persist_project_media_file,
     resolve_continuity_ref_image,
     should_default_scene_continuity,
+    sync_continuity_checkbox_state,
 )
 from core.storyboard_params import (
     build_duration_hints,
@@ -331,12 +332,17 @@ def render_shot_card(
                         or (prev_shot.get("keyframe_path") and Path(prev_shot["keyframe_path"]).exists())
                     )
                 )
+                cont_key = sync_continuity_checkbox_state(
+                    st.session_state,
+                    shot_id=shot_id,
+                    has_prev_visual=has_prev_visual,
+                    default_enabled=should_default_scene_continuity(shot, prev_shot),
+                )
                 use_continuity = st.checkbox(
                     "🔗 同場連戲參考",
-                    value=should_default_scene_continuity(shot, prev_shot),
                     disabled=not has_prev_visual,
                     help="自動帶入上一鏡尾幀（無尾幀則用上一鏡首幀）作為光影／色溫／陳設連戲參考",
-                    key=f"kf_cont_{shot_id}",
+                    key=cont_key,
                 )
                 preview_cont_path = None
                 if use_continuity and prev_shot:

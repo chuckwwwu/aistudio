@@ -1,5 +1,6 @@
 """Shot & project media file-and-DB operations (zero Streamlit dependency)."""
 
+from collections.abc import MutableMapping
 import json
 import os
 from pathlib import Path
@@ -258,6 +259,36 @@ def should_default_scene_continuity(
         return True
     prev_kf = (prev_shot.get("keyframe_path") or "").strip()
     return bool(prev_kf and Path(prev_kf).exists())
+
+
+def sync_continuity_checkbox_state(
+    state: MutableMapping[str, Any],
+    shot_id: int,
+    has_prev_visual: bool,
+    default_enabled: bool,
+) -> str:
+    """同步同場連戲勾選框的 session_state 預設值，保留使用者手動選擇。"""
+    key = f"kf_cont_{shot_id}"
+    default_sig_key = f"_kf_cont_default_{shot_id}"
+    target = bool(default_enabled) if has_prev_visual else False
+
+    if not has_prev_visual:
+        state[key] = False
+        state[default_sig_key] = False
+        return key
+
+    if key not in state:
+        state[key] = target
+        state[default_sig_key] = target
+        return key
+
+    prev_default = state.get(default_sig_key)
+    if prev_default != target:
+        if prev_default is None or bool(state[key]) == bool(prev_default):
+            state[key] = target
+        state[default_sig_key] = target
+
+    return key
 
 
 def resolve_continuity_ref_image(
