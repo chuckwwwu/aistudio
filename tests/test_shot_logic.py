@@ -287,3 +287,99 @@ def test_continuity_and_batch_generate_missing_keyframes(tmp_path: Path):
     assert len(res["errors"]) == 1
     assert recorded_conts == [str(existing_kf), str(kf_dir / "shot_002_id2.png"), None]
     assert progress_calls[-1] == (3, 3)
+
+
+def test_continuity_ref_preview_resolution_and_mtime_cache(tmp_path: Path):
+    """Verify continuity ref resolution across clip/keyframe/empty states and mtime cache invalidation."""
+    from core.protocols import VideoEngineProtocol
+    from core.shot_logic import resolve_continuity_ref_image, should_default_scene_continuity
+    from core.storyboard_params import prioritize_keyframe_refs
+
+    kf_dir = tmp_path / "keyframes"
+    kf_dir.mkdir()
+    prev_kf = kf_dir / "shot_001_id1.png"
+    prev_kf.write_bytes(b"prev-kf")
+    prev_clip = tmp_path / "shot_001_id1.mp4"
+    prev_clip.write_bytes(b"prev-mp4-v1")
+
+    extract_payload = b"tail-frame-v1"
+    mock_ve = MagicMock(spec=VideoEngineProtocol)
+
+    def _fake_extract(video_path, output_image_path, **kwargs):
+        output_image_path.write_bytes(extract_payload)
+        return output_image_path
+
+    mock_ve.extract_last_frame.side_effect = _fake_extract
+
+    # 1a. Prev shot with both clip and keyframe -> extracts _cont_prev_{id}.jpg and matches prioritize_keyframe_refs
+    prev_with_both = {
+        "id": 1,
+        "order_index": 1,
+        "scene_id": "S01",
+        "keyframe_path": str(prev_kf),
+        "clip_path": str(prev_clip),
+    }
+    cur_shot = {"id": 2, "order_index": 2, "scene_id": "S01", "character_ids": []}
+    res_both = resolve_continuity_ref_image(prev_with_both, kf_dir, video_engine=mock_ve, default_tail_cut=0.2)
+    expected_cache = kf_dir / "_cont_prev_1.jpg"
+    assert res_both == str(expected_cache)
+    assert expected_cache.read_bytes() == b"tail-frame-v1"
+    assert mock_ve.extract_last_frame.call_count == 1
+
+    plan = prioritize_keyframe_refs(cur_shot, {}, max_refs=4, check_exists=True, continuity_ref_path=res_both)
+    assert plan["continuity_ref_path"] == str(expected_cache)
+
+    # 4a. Rerun cache hit: repeating without clip update must not re-run extract_last_frame
+    res_cached = resolve_continuity_ref_image(prev_with_both, kf_dir, video_engine=mock_ve, default_tail_cut=0.2)
+    assert res_cached == str(expected_cache)
+    assert mock_ve.extract_last_frame.call_count == 1
+
+    # 4b. Clip updated (newer mtime_ns) -> re-extracts and updates cached tail frame
+    extract_payload = b"tail-frame-v2"
+    prev_clip.write_bytes(b"prev-mp4-v2")
+    newer_ns = expected_cache.stat().st_mtime_ns + 2_000_000_000
+    os.utime(prev_clip, ns=(newer_ns, newer_ns))
+    res_updated = resolve_continuity_ref_image(prev_with_both, kf_dir, video_engine=mock_ve, default_tail_cut=0.2)
+    assert res_updated == str(expected_cache)
+    assert mock_ve.extract_last_frame.call_count == 2
+    assert expected_cache.read_bytes() == b"tail-frame-v2"
+
+    # 1b. Prev shot with clip ONLY (no keyframe) -> returns extracted jpg, never .mp4
+    mock_ve_clip_only = MagicMock(spec=VideoEngineProtocol)
+    mock_ve_clip_only.extract_last_frame.side_effect = _fake_extract
+    prev_clip_only = {
+        "id": 10,
+        "order_index": 10,
+        "scene_id": "S01",
+        "keyframe_path": "",
+        "clip_path": str(prev_clip),
+    }
+    res_clip_only = resolve_continuity_ref_image(prev_clip_only, kf_dir, video_engine=mock_ve_clip_only)
+    assert res_clip_only == str(kf_dir / "_cont_prev_10.jpg")
+    assert not res_clip_only.endswith(".mp4")
+
+    # 2. Prev shot with keyframe ONLY (no clip) -> returns keyframe_path without calling extract_last_frame
+    mock_ve_unused = MagicMock(spec=VideoEngineProtocol)
+    prev_kf_only = {
+        "id": 11,
+        "order_index": 11,
+        "scene_id": "S01",
+        "keyframe_path": str(prev_kf),
+        "clip_path": "",
+    }
+    assert resolve_continuity_ref_image(prev_kf_only, kf_dir, video_engine=mock_ve_unused) == str(prev_kf)
+    assert mock_ve_unused.extract_last_frame.call_count == 0
+
+    # 3. Prev shot with neither clip nor keyframe (or None) -> disabled and returns None without error
+    prev_empty = {
+        "id": 12,
+        "order_index": 12,
+        "scene_id": "S01",
+        "keyframe_path": str(tmp_path / "missing.png"),
+        "clip_path": "",
+    }
+    assert should_default_scene_continuity(cur_shot, prev_empty) is False
+    assert should_default_scene_continuity(cur_shot, None) is False
+    assert resolve_continuity_ref_image(prev_empty, kf_dir, video_engine=mock_ve_unused) is None
+    assert resolve_continuity_ref_image(None, kf_dir, video_engine=mock_ve_unused) is None
+    assert mock_ve_unused.extract_last_frame.call_count == 0

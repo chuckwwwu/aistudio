@@ -340,12 +340,16 @@ def render_shot_card(
                 )
                 preview_cont_path = None
                 if use_continuity and prev_shot:
-                    pkf = (prev_shot.get("keyframe_path") or "").strip()
-                    pclip = (prev_shot.get("clip_path") or "").strip()
-                    if pkf and Path(pkf).exists():
-                        preview_cont_path = pkf
-                    elif pclip and Path(pclip).exists():
-                        preview_cont_path = pclip
+                    try:
+                        preview_cont_path = resolve_continuity_ref_image(
+                            prev_shot,
+                            kf_dir=kf_dir,
+                            video_engine=video_engine,
+                            default_tail_cut=default_tail_cut,
+                        )
+                    except Exception:
+                        pkf = (prev_shot.get("keyframe_path") or "").strip()
+                        preview_cont_path = pkf if (pkf and Path(pkf).exists()) else None
 
                 ref_plan = prioritize_keyframe_refs(
                     shot,
